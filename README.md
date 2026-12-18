@@ -177,10 +177,16 @@ Each run writes to `/work/runs/onpolicyness/<level>_<correction>_s<seed>/`:
   between the behaviour and target policies then comes only from train/inference mismatch (sync) or
   staleness (async), never from multi-epoch PPO drift.
 
-**Off-policy correction** (`--correction`, held fixed across levels). The default is `tis`: clip
-against the trainer's current policy, then weight by π_trainer/π_rollout truncated at 2.0 (the
-decoupled-PPO form). Under `strict` this weight is exactly 1. Alternatives: `rollout-logprobs` (what
-MRPD's async experts used) and `none`.
+**Off-policy correction** (`--correction`, held fixed across levels). The study uses
+`rollout-logprobs`, the default, which is what MRPD's async experts used. The PPO ratio is taken
+against the engine's own log-probs, so the 0.2 / 0.28 clip bounds train/inference mismatch and
+staleness together. No TIS or MIS is applied.
+
+Under `strict` the two sides' log-probs are bitwise equal, so all three choices coincide there.
+Alternatives, kept for ablations:
+- `tis`: clip against the trainer's current policy, then weight by π_trainer/π_rollout truncated at
+  2.0 (decoupled-PPO form).
+- `none`: ratio against the trainer's recompute; staleness is left uncorrected.
 
 ## Evaluation
 

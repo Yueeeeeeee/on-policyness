@@ -18,8 +18,8 @@ changes:
   fully-async  train_async.py  actor A / rollout 8-A     theta_{k-N..k-1}, may change   generation never stops; in-flight
                  --fully-async                            mid-trajectory                 requests keep going across updates
 
-The off-policy correction (--correction) is held fixed across levels. Under `strict` the trainer's and
-the engine's log-probs are bitwise equal, so TIS weights are exactly 1 and it is a no-op there.
+The off-policy correction (--correction, default rollout-logprobs) is held fixed across levels. Under
+`strict` the trainer's and the engine's log-probs are bitwise equal, so all three choices coincide there.
 """
 
 from __future__ import annotations
@@ -47,10 +47,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     level: Level = "sync"
     # fully-async only: --max-weight-staleness, also enforced at submission (AReaL bound).
     staleness: int = 2
+    # rollout-logprobs (the study's choice, as in MRPD's async experts): the PPO ratio's denominator is
+    #      the engine's own log-prob, so the 0.2/0.28 clip bounds mismatch and staleness together.
     # tis: decoupled-PPO style (clip against the trainer's current policy, truncated IS weight
-    #      pi_trainer / pi_rollout, clip 2.0). rollout-logprobs: PPO ratio against the engine's log-probs
-    #      (what MRPD's async experts used). none: ratio against the trainer's recompute, nothing else.
-    correction: Literal["tis", "rollout-logprobs", "none"] = "tis"
+    #      pi_trainer / pi_rollout, clip 2.0). none: ratio against the trainer's recompute; staleness is
+    #      left uncorrected.
+    correction: Literal["rollout-logprobs", "tis", "none"] = "rollout-logprobs"
 
     num_gpus_per_node: int = 8
     # strict only: re-score the finished trajectory by SGLang prefill (miles' default true-on-policy plan).

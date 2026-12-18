@@ -2,7 +2,7 @@
 # Evaluate every saved checkpoint of one run with MRPD's own ReTool eval harness
 # (same prompt, sandbox and grader the MRPD paper numbers were produced with).
 #
-#   MRPD_ROOT=/work/MRPD bash scripts/eval_checkpoints.sh /work/runs/onpolicyness/sync_tis_s1234
+#   MRPD_ROOT=/work/MRPD bash scripts/eval_checkpoints.sh /work/runs/onpolicyness/sync_rollout-logprobs_s1234
 #
 # For each finished FSDP checkpoint <run>/iter_XXXXXXX (meta.json present):
 #   1. convert it to HF with miles' tools/convert_fsdp_to_hf.py into <run>/iter_XXXXXXX/hf
