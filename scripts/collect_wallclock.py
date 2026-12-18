@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Join offline eval results with each checkpoint's wall-clock time, across runs.
+
+    python scripts/collect_wallclock.py /root/runs/onpolicyness/*  --csv results.csv --plot results.png
+
+Wall-clock of checkpoint iter_N = the save timestamp in iter_N/meta.json minus the run's launch time
+(run_meta.json, written by run_retool.py). That counts startup, every rollout and training step, and
+the checkpoint saves themselves; it excludes offline eval. Runs that were restarted have more than one
+launch: their downtime between launches is removed by measuring each checkpoint from the most recent
+launch before it and adding the full length of the earlier segments (taken as each segment's last
+export).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+ITER_RE = re.compile(r"iter_(\d+)$")
+
+
+def _launch_times(run: Path) -> list[float]:
+    meta = run / "run_meta.json"
+    if not meta.exists():
+        return []
+    return sorted(launch["launch_time"] for launch in json.loads(meta.read_text())["launches"])
+
+
+def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
+    """(optimizer steps done, save timestamp, iter dir) of every finished FSDP checkpoint.
+
+    miles' FSDP checkpointer writes iter_N/meta.json last, with the wall-clock time of the save.
+    """
+    out = []
+    for meta in run.glob("iter_*/meta.json"):
+        match = ITER_RE.search(meta.parent.name)
+        if not match:
+            continue
+        timestamp = json.loads(meta.read_text()).get("timestamp") or meta.stat().st_mtime
+        out.append((int(match.group(1)), float(timestamp), meta.parent))
+    return sorted(out)
+
+
+def _wallclock(checkpoints: list[tuple[int, float, Path]], launches: list[float]) -> dict[int, float]:
+    """Seconds of active run time at each checkpoint, stitching restarted segments together."""
+    result: dict[int, float] = {}
+    offset = 0.0
+    for i, start in enumerate(launches):
+        end = launches[i + 1] if i + 1 < len(launches) else float("inf")
+        segment = [(step, t) for step, t, _ in checkpoints if start <= t < end]
+        for step, t in segment:
+            result[step] = offset + (t - start)
+        if segment:
+            offset += segment[-1][1] - start
+    return result
+
+
+def _scores(iter_dir: Path, run: Path) -> tuple[dict[str, float], float]:
+    """Per-dataset accuracy and the worst timeout rate.
+
+    MRPD's eval drops timed-out samples (1200 s wall-clock cap) from the accuracy instead of counting
+    them wrong, so a policy that times out more is not penalized. Keep an eye on that rate.
+    """
+    scores, worst_timeout = {}, 0.0
+    for summary in (run / "eval" / iter_dir.name).glob("*/*/summary.json"):
+        data = json.loads(summary.read_text())
+        scores[summary.parent.name] = data["accuracy"]
+        worst_timeout = max(worst_timeout, data.get("timeout_stats", {}).get("timeout_rate", 0.0))
+    return scores, worst_timeout
+
+
+def _exp_meta(run: Path) -> dict:
+    meta = run / "run_meta.json"
+    return json.loads(meta.read_text())["script_args"] if meta.exists() else {}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--plot", type=Path)
+    args = parser.parse_args()
+
+    rows = []
+    datasets: set[str] = set()
+    for run in args.runs:
+        if not run.is_dir():
+            continue
+        launches = _launch_times(run)
+        if not launches:
+            print(f"[skip] {run}: no run_meta.json", file=sys.stderr)
+            continue
+        if len(launches) > 1:
+            print(f"[note] {run}: {len(launches)} launches, downtime between them removed", file=sys.stderr)
+        checkpoints = _checkpoints(run)
+        wall = _wallclock(checkpoints, launches)
+        meta = _exp_meta(run)
+        for step, _, iter_dir in checkpoints:
+            scores, timeout_rate = _scores(iter_dir, run)
+            if not scores:
+                continue
+            if timeout_rate > 0.01:
+                print(f"[warn] {run.name} {iter_dir.name}: eval timeout rate {timeout_rate:.1%}", file=sys.stderr)
+            datasets |= scores.keys()
+            rows.append(
+                {
+                    "run": run.name,
+                    "level": meta.get("level", ""),
+                    "staleness": meta.get("staleness", "") if meta.get("level") == "fully-async" else "",
+                    "correction": meta.get("correction", ""),
+                    "step": step,
+                    "hours": round(wall.get(step, float("nan")) / 3600, 4),
+                    **scores,
+                    "mean": sum(scores.values()) / len(scores),
+                    "max_timeout_rate": timeout_rate,
+                }
+            )
+
+    if not rows:
+        sys.exit("no evaluated checkpoints found")
+    columns = ["run", "level", "staleness", "correction", "step", "hours", *sorted(datasets), "mean", "max_timeout_rate"]
+    rows.sort(key=lambda r: (r["run"], r["step"]))
+
+    width = max(len(r["run"]) for r in rows)
+    print(f"{'run':<{width}}  {'step':>5}  {'hours':>6}  {'mean':>6}")
+    for r in rows:
+        print(f"{r['run']:<{width}}  {r['step']:>5}  {r['hours']:>6.2f}  {r['mean']:>6.3f}")
+
+    if args.csv:
+        with args.csv.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+    if args.plot:
+        import matplotlib.pyplot as plt
+
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
+        for run in sorted({r["run"] for r in rows}):
+            pts = [r for r in rows if r["run"] == run]
+            axes[0].plot([p["hours"] for p in pts], [p["mean"] for p in pts], marker="o", label=run)
+            axes[1].plot([p["step"] for p in pts], [p["mean"] for p in pts], marker="o", label=run)
+        axes[0].set_xlabel("wall-clock (h, 8x H100)")
+        axes[1].set_xlabel("optimizer step")
+        axes[0].set_ylabel("mean accuracy, 6 math sets")
+        axes[1].legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(args.plot, dpi=150)
+
+
+if __name__ == "__main__":
+    main()

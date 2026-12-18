@@ -1,0 +1,311 @@
+"""Launch one ReTool GRPO run on miles at a chosen on-policyness level.
+
+    python scripts/run_retool.py --level strict                       # (1) zero train/inference mismatch
+    python scripts/run_retool.py --level sync                         # (2) ordinary synchronous RL
+    python scripts/run_retool.py --level one-step                     # (3) staleness exactly 1
+    python scripts/run_retool.py --level fully-async --staleness 4    # (4) staleness <= N, continuous rollout
+
+Every level shares one recipe (MRPD's ReTool expert: Qwen3-4B-Instruct-2507 + ReTool SFT, GRPO,
+64 prompts x 8 samples, one optimizer step per rollout, 16k-token trajectories, up to 16 tool calls)
+on the same 8 GPUs, the same FSDP trainer and the same attention kernels. Only what defines the level
+changes:
+
+  level        entry           placement                 weights seen by rollout k     extra
+  strict       train.py        colocated, 8 GPUs         theta_k                        deterministic, batch-invariant kernels,
+                                                                                        rollout log-probs re-scored by prefill
+  sync         train.py        colocated, 8 GPUs         theta_k
+  one-step     train_async.py  actor A / rollout 8-A     theta_{k-1}, whole trajectory  rollout k+1 overlaps training on k
+  fully-async  train_async.py  actor A / rollout 8-A     theta_{k-N..k-1}, may change   generation never stops; in-flight
+                 --fully-async                            mid-trajectory                 requests keep going across updates
+
+The off-policy correction (--correction) is held fixed across levels. Under `strict` the trainer's and
+the engine's log-probs are bitwise equal, so TIS weights are exactly 1 and it is a no-op there.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import typer
+
+from miles.true_on_policy import build_true_on_policy_launch_plan
+from miles.utils.external_utils import command_utils
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+Level = Literal["strict", "sync", "one-step", "fully-async"]
+
+
+@dataclass
+class ScriptArgs(command_utils.ExecuteTrainConfig):
+    level: Level = "sync"
+    # fully-async only: --max-weight-staleness, also enforced at submission (AReaL bound).
+    staleness: int = 2
+    # tis: decoupled-PPO style (clip against the trainer's current policy, truncated IS weight
+    #      pi_trainer / pi_rollout, clip 2.0). rollout-logprobs: PPO ratio against the engine's log-probs
+    #      (what MRPD's async experts used). none: ratio against the trainer's recompute, nothing else.
+    correction: Literal["tis", "rollout-logprobs", "none"] = "tis"
+
+    num_gpus_per_node: int = 8
+    # strict only: re-score the finished trajectory by SGLang prefill (miles' default true-on-policy plan).
+    # Turn off once, as a diagnostic, to check the decode path itself is bitwise equal on multi-turn.
+    strict_prefill_recompute: bool = True
+
+    # async levels only: trainer GPUs; the rest serve rollout. Tune per level with a short pilot
+    # (watch the trainer's wait time vs the buffer) and report the split you used.
+    actor_gpus: int = 4
+
+    # /work is the host directory mounted into the container (see README)
+    hf_checkpoint: str = "/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT"
+    # The true-on-policy contract is looked up by the base model name, not the checkpoint path.
+    model_name: str = "Qwen3-4B-Instruct-2507"
+    prompt_data: str = "/work/data/math-train/train.jsonl"
+    save_root: str = "/work/runs/onpolicyness"
+    exp_name: str = ""
+
+    # --- recipe (MRPD teacher_grpo_math.sh) ---
+    num_rollout: int = 500
+    rollout_batch_size: int = 64
+    n_samples_per_prompt: int = 8
+    max_seq_len: int = 16384
+    max_turns: int = 16
+    max_tool_calls: int = 16
+    temperature: float = 1.0
+    lr: float = 1e-6
+    eps_clip: float = 0.2
+    eps_clip_high: float = 0.28
+    seed: int = 1234
+
+    # --- systems ---
+    max_tokens_per_gpu: int = 32768
+    attn_implementation: str = "flash_attention_3"
+    sglang_mem_fraction: float = 0.0  # 0 -> 0.7 colocated, 0.85 on a dedicated rollout pool
+    sglang_server_concurrency: int = 0  # 0 -> miles default
+    # 0 -> SGLang's default, as in miles' FSDP true-on-policy e2e test (MRPD's 4096 was for 40 GB cards)
+    chunked_prefill_size: int = 0
+
+    # --- outputs ---
+    # FSDP checkpoint (model weights only) every N steps -> iter_N/{model,meta.json}; meta.json carries the
+    # save timestamp used as wall-clock. Converted to HF and evaluated offline (scripts/eval_checkpoints.sh).
+    save_interval: int = 20
+    keep_optimizer: bool = False  # True makes runs resumable at ~4x the checkpoint size
+    dump_rollouts: bool = False  # per-step rollout dumps for per-turn mismatch/staleness analysis (large)
+    wandb_project: str = "onpolicyness-retool"
+    extra_args: str = ""
+    dry_run: bool = False  # print the resolved train command and exit
+
+    run_id: str = field(default_factory=command_utils.create_run_id)
+
+    def __post_init__(self):
+        if not self.exp_name:
+            tag = f"fully-async-n{self.staleness}" if self.level == "fully-async" else self.level
+            self.exp_name = f"{tag}_{self.correction}_s{self.seed}"
+        if self.level in ("one-step", "fully-async"):
+            assert 0 < self.actor_gpus < self.num_gpus_per_node, "actor_gpus must leave GPUs for rollout"
+        if self.level == "fully-async":
+            assert self.staleness >= 1, "use --level sync for staleness 0"
+
+
+def _flags(**kwargs) -> str:
+    out = []
+    for key, value in kwargs.items():
+        flag = "--" + key.replace("_", "-")
+        if value is True:
+            out.append(flag)
+        elif value is False or value is None:
+            continue
+        else:
+            out.append(f"{flag} {shlex.quote(str(value))}")
+    return " ".join(out) + " "
+
+
+def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
+    save_dir = f"{args.save_root}/{args.exp_name}"
+    colocated = args.level in ("strict", "sync")
+
+    ckpt = _flags(
+        hf_checkpoint=args.hf_checkpoint,
+        save=save_dir,
+        load=save_dir,  # resume in place if the run is restarted
+        save_interval=args.save_interval,
+        no_save_optim=not args.keep_optimizer,
+    )
+
+    rollout = _flags(
+        prompt_data=args.prompt_data,
+        input_key="prompt",
+        label_key="label",
+        rollout_shuffle=True,
+        rollout_seed=args.seed,
+        num_rollout=args.num_rollout,
+        rollout_batch_size=args.rollout_batch_size,
+        n_samples_per_prompt=args.n_samples_per_prompt,
+        # one optimizer step per rollout: in sync mode the PPO ratio starts at 1, so any distance between
+        # behaviour and target policy comes only from mismatch (sync) or staleness (async)
+        global_batch_size=args.rollout_batch_size * args.n_samples_per_prompt,
+        max_seq_len=args.max_seq_len,
+        rollout_max_response_len=args.max_seq_len,
+        rollout_temperature=args.temperature,
+        balance_data=True,
+        reward_key="score",
+        custom_generate_function_path="retool_miles.generate_retool.generate",
+        custom_rm_path="retool_miles.reward.reward_func",
+        retool_max_turns=args.max_turns,
+        retool_max_tool_calls=args.max_tool_calls,
+    )
+    if args.dump_rollouts:
+        rollout += _flags(save_debug_rollout_data=f"{save_dir}/rollouts/rollout_{{rollout_id}}.pt")
+
+    algo = _flags(
+        advantage_estimator="grpo",
+        entropy_coef=0.0,
+        eps_clip=args.eps_clip,
+        eps_clip_high=args.eps_clip_high,
+        get_mismatch_metrics=True,
+        use_tis=args.correction == "tis",
+        tis_clip=2.0 if args.correction == "tis" else None,
+        use_rollout_logprobs=args.correction == "rollout-logprobs",
+    )
+
+    optim = _flags(
+        optimizer="adam",
+        lr=args.lr,
+        lr_decay_style="constant",
+        weight_decay=0.1,
+        adam_beta1=0.9,
+        adam_beta2=0.98,
+    )
+
+    mem = args.sglang_mem_fraction or (0.7 if colocated else 0.85)
+    sglang = _flags(
+        rollout_num_gpus_per_engine=1,
+        sglang_mem_fraction_static=mem,
+        # same attention kernel family in every level (strict requires fa3)
+        sglang_attention_backend="fa3",
+        sglang_chunked_prefill_size=args.chunked_prefill_size or None,
+        sglang_server_concurrency=args.sglang_server_concurrency or None,
+    )
+
+    backend = _flags(
+        train_backend="fsdp",
+        attn_implementation=args.attn_implementation,
+        gradient_checkpointing=True,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=args.max_tokens_per_gpu,
+        update_weight_buffer_size=512 * 1024 * 1024,
+    )
+
+    if colocated:
+        placement = _flags(
+            colocate=True,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=args.num_gpus_per_node,
+            num_gpus_per_node=args.num_gpus_per_node,
+        )
+        train_script = "train.py"
+    else:
+        placement = _flags(
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=args.actor_gpus,
+            rollout_num_gpus=args.num_gpus_per_node - args.actor_gpus,
+            num_gpus_per_node=args.num_gpus_per_node,
+        )
+        train_script = "train_async.py"
+    if args.level == "fully-async":
+        placement += _flags(
+            fully_async=True,
+            update_weights_interval=1,
+            max_weight_staleness=args.staleness,
+            async_submit_within_staleness=True,
+            pause_generation_mode="retract",
+        )
+
+    env: dict[str, str] = {"RETOOL_SANDBOX_CONCURRENCY": os.environ.get("RETOOL_SANDBOX_CONCURRENCY", "128")}
+    strict = ""
+    if args.level == "strict":
+        plan = build_true_on_policy_launch_plan(
+            _PlanArgs(model_name=args.model_name, rollout_num_gpus_per_engine=1)
+        )
+        strict = plan.train_args
+        if not args.strict_prefill_recompute:
+            # Diagnostic: keep the decode-path log-probs, to check that decode == prefill bitwise on
+            # multi-turn trajectories (train/train_rollout_logprob_abs_diff must still be exactly 0).
+            strict = strict.replace("--recompute-logprobs-via-prefill", "")
+        env.update(plan.env_vars)
+
+    misc = _flags(
+        log_multi_turn=True,
+        seed=args.seed,
+        # decode-vs-prefill log-prob check (active only when the prefill recompute is on, i.e. strict)
+        custom_rollout_log_function_path="retool_miles.metrics.log_rollout_data",
+    )
+    wandb = ""
+    if key := os.environ.get("WANDB_API_KEY"):
+        wandb = _flags(
+            use_wandb=True,
+            wandb_project=args.wandb_project,
+            wandb_group=args.exp_name,
+            wandb_key=key,
+            disable_wandb_random_suffix=True,
+        )
+
+    # strict's plan comes after the shared flags so its kernel choices win where they overlap.
+    train_args = ckpt + rollout + algo + optim + sglang + backend + placement + misc + wandb + strict + args.extra_args
+    return train_args, env, train_script
+
+
+@dataclass
+class _PlanArgs:
+    model_name: str
+    rollout_num_gpus_per_engine: int
+    true_on_policy: bool = True
+    train_backend: str = "fsdp"
+    tensor_model_parallel_size: int = 1
+    context_parallel_size: int = 1
+    pipeline_model_parallel_size: int = 1
+    true_on_policy_contract: str | None = None
+
+
+def _write_run_meta(args: ScriptArgs, train_args: str, train_script: str) -> None:
+    """Launch time and config, read by scripts/collect_wallclock.py. The key is masked."""
+    save_dir = Path(args.save_root) / args.exp_name
+    save_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = save_dir / "run_meta.json"
+    launches = json.loads(meta_path.read_text())["launches"] if meta_path.exists() else []
+    masked = train_args
+    if key := os.environ.get("WANDB_API_KEY"):
+        masked = masked.replace(key, "***")
+    launches.append({"launch_time": time.time(), "train_script": train_script, "train_args": masked})
+    meta_path.write_text(
+        json.dumps({"exp_name": args.exp_name, "script_args": asdict(args), "launches": launches}, indent=2, default=str)
+    )
+
+
+@command_utils.dataclass_cli
+def main(args: ScriptArgs):
+    train_args, env, train_script = build_train_args(args)
+    if args.dry_run:
+        print(train_script)
+        print(json.dumps(env))
+        print(train_args.replace(" --", " \\\n  --"))
+        return
+    _write_run_meta(args, train_args, train_script)
+    U = args.create_backend()
+    U.execute_train(
+        train_args=train_args,
+        num_gpus_per_node=args.num_gpus_per_node,
+        megatron_model_type=None,
+        train_script=train_script,
+        extra_env_vars=env,
+        extra_python_paths=(str(REPO_ROOT),),
+    )
+
+
+if __name__ == "__main__":
+    typer.run(main)

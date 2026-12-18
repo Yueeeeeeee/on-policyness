@@ -1,0 +1,262 @@
+# On-policyness × long-horizon multi-turn RL (ReTool on miles)
+
+**Question.** How much does on-policyness matter for multi-turn tool-use RL (ReTool, up to 16 tool
+calls and 16k tokens per trajectory) when the comparison is **fair in wall-clock time**?
+
+| Level | `--level` | Weights that generate rollout k | How |
+|---|---|---|---|
+| (1) strict on-policy | `strict` | θ_k; trainer and engine log-probs bitwise equal | miles true-on-policy: deterministic, batch-invariant kernels, FA3, rollout log-probs re-scored by prefill |
+| (2) ordinary sync | `sync` | θ_k | colocated, ordinary kernels |
+| (3) staleness exactly 1 | `one-step` | θ_{k-1}, one version per trajectory | `train_async.py`: rollout k+1 overlaps training on k; weights update only after it finishes |
+| (4) staleness ≤ N | `fully-async --staleness N` | θ_{k-N..k-1}, version may change mid-trajectory | `--fully-async --max-weight-staleness N --async-submit-within-staleness` |
+
+## Design: MRPD's ReTool protocol on miles' token-level machinery
+
+Both ReTool implementations were compared: miles `examples/retool_v2` at commit `8c1b4fc` and
+MRPD's `train/src/generate_with_retool.py` + `tool_sandbox.py`. MRPD's is the better basis for this
+study; `retool_v2` has problems that matter here:
+
+| | miles `retool_v2` | MRPD ReTool | this repo |
+|---|---|---|---|
+| Sandbox vs. event loop | **blocks it**: `Popen.communicate` inside a coroutine stalls the whole rollout loop for each tool call (up to 120 s) | `asyncio.to_thread`, capped at min(32, cpu+4) threads | `asyncio.create_subprocess_exec`, non-blocking, semaphore 128 |
+| Tool | no sympy/numpy, stateless | sympy/numpy preloaded; "stateful notebook" (replays successful cells) | same as MRPD |
+| Reward | tool-call shaping reads `metadata["tool_call_count"]`, which is never written, so the bonus is always 0 | ±1 strict `\boxed{}`, no shaping | same as MRPD |
+| Length budget | 8192 per turn, no trajectory cap | 16384 per trajectory | `--max-seq-len 16384` |
+| Start point / eval | internal SFT ckpt, dapo-17k, aime24 only | public SFT ckpt, `math-train`, 6 benchmarks, published expert numbers | same as MRPD |
+| Trainer | Megatron (**`--true-on-policy-mode` raises NotImplementedError on Megatron in this miles**) | slime Megatron | **FSDP** for all four levels |
+
+The first row is the decisive one. When tool latency depends on how many trajectories are in flight,
+a sync-vs-async wall-clock comparison measures the sandbox, not on-policyness.
+
+What this repo does:
+- **Conversation protocol is byte-identical to MRPD**: system prompt, tool spec, stop at
+  `</tool_call>`, observation layout, action-parsing priority, invalid-action feedback, 16 turns /
+  16 tool calls. A test checks that our prompt + one tool call + its observation render exactly as
+  the Qwen chat template renders the SFT conversation.
+- **Token bookkeeping is miles' own** (`compute_request_payload`, `update_sample_from_response`,
+  `append_observation_tokens`). Turns are appended, never re-rendered or re-tokenized, so rollout
+  log-probs, weight versions, prefill recompute and fully-async retract work unchanged.
+
+Deliberate deviations from MRPD's run, held equal across all four levels:
+- FSDP instead of Megatron.
+- TP=1 rollout engines.
+- SGLang's default chunked-prefill size instead of MRPD's 4096, which was set for 40 GB A100s.
+- Non-blocking sandbox.
+- MRPD's "memory usage too high" tool error is removed. It measured the rollout actor's RSS, not the
+  child process.
+
+## Layout
+
+```
+retool_miles/
+  protocol.py         MRPD protocol (pure functions)
+  sandbox.py          stateful Python sandbox (MRPD semantics, non-blocking)
+  generate_retool.py  --custom-generate-function-path
+  reward.py           --custom-rm-path
+  metrics.py          --custom-rollout-log-function-path: per-step decode-vs-prefill log-prob check
+scripts/
+  run_retool.py         one launcher for all four levels (--dry-run prints the full command)
+  eval_checkpoints.sh   FSDP ckpt -> HF -> MRPD's eval harness, for every saved step
+  collect_wallclock.py  joins eval results with wall-clock; table, CSV, plot
+tests/                  29 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
+```
+
+## Setup
+
+### 1. Host
+
+- One 8×H100 (80 GB) node per training run. The launcher runs `ray stop` and `pkill sglang` before it
+  starts, so **only one run per node at a time**.
+- A separate GPU node, or the same node after training, for evaluation.
+- A host directory mounted as `/work` in every container. Budget for:
+  - the SFT checkpoint (~8 GB);
+  - per run, 25 FSDP checkpoints (one every 20 steps), weights only;
+  - temporary HF copies during eval.
+
+  Plan for several hundred GB per run.
+
+```bash
+export WORK=/data/onpolicyness          # any host path
+mkdir -p $WORK/{ckpt,data,runs}
+```
+
+### 2. Container (pinned)
+
+The code was written and checked against miles commit `8c1b4fc` (2026-12-17). The image built right
+after it is `dev-202612180536`.
+
+```bash
+docker pull radixark/miles:dev-202612180536
+docker run -it --gpus all --ipc=host --shm-size=32g \
+  --ulimit memlock=-1 --ulimit stack=67108864 --network=host \
+  -v $WORK:/work --name onpolicyness radixark/miles:dev-202612180536 /bin/bash
+```
+
+Inside the container, miles is installed editable at `/root/miles`. Check that it is at `8c1b4fc`. If it
+is not, check it out; the install is editable, so a checkout is enough:
+
+```bash
+git -C /root/miles log -1 --format='%h %ci'
+# if it is not 8c1b4fc:
+git -C /root/miles fetch --depth 1 origin 8c1b4fc5240216c9dcbf0dd02ab6291584a11c04
+git -C /root/miles checkout 8c1b4fc5240216c9dcbf0dd02ab6291584a11c04
+```
+
+### 3. Code, checkpoint, data
+
+```bash
+cd /work
+git clone https://github.com/Yueeeeeeee/on-policyness.git /work/on-policyness
+git clone https://github.com/Yueeeeeeee/MRPD /work/MRPD    # only its eval harness is used; no submodules needed
+
+hf download baohao/Math_Qwen3-4B-Instruct-2507_SFT --local-dir /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT
+hf download baohao/math-train --repo-type dataset --local-dir /work/data/math-train   # -> train.jsonl
+
+export WANDB_API_KEY=...                                  # optional; without it nothing is logged to W&B
+```
+
+These are the launcher's default paths. Override them with `--hf-checkpoint`, `--prompt-data` and
+`--save-root`.
+
+### 4. Sanity checks (no GPU needed)
+
+```bash
+cd /work/on-policyness
+hf download Qwen/Qwen3-4B-Instruct-2507 --include "tokenizer*" "vocab.json" "merges.txt" --local-dir /tmp/qwen3_tok
+QWEN3_TOKENIZER_DIR=/tmp/qwen3_tok python -m pytest -q          # expect 29 passed
+python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
+```
+
+## Running the experiment
+
+```bash
+cd /work/on-policyness
+python scripts/run_retool.py --level strict
+python scripts/run_retool.py --level sync
+python scripts/run_retool.py --level one-step    --actor-gpus 4
+python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2   # and 4, 8
+# repeat each with --seed 1 / 2 / 3
+```
+
+Each run writes to `/work/runs/onpolicyness/<level>_<correction>_s<seed>/`:
+- `run_meta.json`: launch time and the full command;
+- `iter_XXXXXXX/{model,meta.json}`: FSDP checkpoints, `meta.json` holds the save timestamp;
+- W&B logs, if enabled.
+
+**Recipe** (MRPD's math expert):
+- GRPO, 64 prompts × 8 samples, lr 1e-6 constant, eps-clip 0.2 / 0.28, no KL or entropy terms,
+  temperature 1.
+- 16 turns / 16 tool calls, 16384 tokens per trajectory, 500 rollouts.
+- **One optimizer step per rollout.** Under sync, the PPO ratio therefore starts at 1. Any distance
+  between the behaviour and target policies then comes only from train/inference mismatch (sync) or
+  staleness (async), never from multi-epoch PPO drift.
+
+**Off-policy correction** (`--correction`, held fixed across levels). The default is `tis`: clip
+against the trainer's current policy, then weight by π_trainer/π_rollout truncated at 2.0 (the
+decoupled-PPO form). Under `strict` this weight is exactly 1. Alternatives: `rollout-logprobs` (what
+MRPD's async experts used) and `none`.
+
+## Evaluation
+
+Evaluation runs in a **separate container** on GPUs no training run uses, so it never enters a run's
+wall-clock. It uses MRPD's own harness (same prompt, sandbox, and `oat` grader as the paper). Every
+saved checkpoint is converted to HF with miles' `tools/convert_fsdp_to_hf.py` first.
+
+```bash
+# in a fresh container from the same image, with /work mounted
+pip install math-verify latex2sympy2_extended          # MRPD grader deps missing from the image
+for run in /work/runs/onpolicyness/*/; do
+  MRPD_ROOT=/work/MRPD bash /work/on-policyness/scripts/eval_checkpoints.sh "$run"
+done
+python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/* --csv results.csv --plot results.png
+```
+
+- Already-evaluated steps are skipped, so the loop can be re-run while training continues.
+- HF copies are deleted after evaluation unless `KEEP_HF=1`.
+- Each checkpoint costs about 6.6k trajectories on 8 GPUs (SGLang dp=8, MRPD's default).
+
+### Data
+
+**Training set:** `baohao/math-train`, 6400 problems (6374 distinct), single user message + label.
+
+**Evaluation sets:** MRPD's six, disjoint from training except for the near-duplicates below.
+
+| Set | Problems | Samples per problem | Near-duplicates of training problems (similarity > 0.9) |
+|---|---|---|---|
+| aime24 | 30 | 8 | 0 |
+| aime25 | 30 | 8 | 0 |
+| amc23 | 40 | 8 | 4 |
+| minerva_math | 272 | 4 | 0 |
+| olympiadbench | 675 | 4 | 9 |
+| math500 | 500 | 4 | 4 |
+
+- **Eval settings** match training: temperature 1.0, top-p 1, 16384 tokens per trajectory, up to 16
+  turns. The metric is mean pass@1.
+- **Timed-out samples are dropped from the accuracy** (1200 s cap per trajectory) rather than counted
+  wrong. `collect_wallclock.py` reports `max_timeout_rate` and warns above 1%.
+- The near-duplicates affect every level equally, so they do not bias level-vs-level comparisons.
+  Report a version without them alongside absolute numbers.
+- AIME alone is noisy: 30 problems × 8 samples gives a standard error of a few points. Use the
+  six-set mean (~1550 problems) as the headline metric. Raise `NUM_SAMPLES_HARD` (e.g. to 32) if AIME
+  is reported on its own.
+
+## Wall-clock-fair protocol
+
+**Held fixed:**
+- the same 8×H100 node;
+- the same recipe and correction;
+- the FSDP trainer with FA3, SGLang with fa3;
+- TP=1, one GPU per engine.
+
+**What varies is exactly what is being compared:**
+- `strict` pays for deterministic kernels and the prefill re-scoring.
+- The async levels split the node between trainer and rollout. Pick `--actor-gpus` for each async
+  level with a ~10-step pilot, so that neither side waits on the other, and report the split.
+  MRPD used 2 train / 6 rollout on A100s.
+
+**Wall-clock definition.** Wall-clock at step N is the save timestamp in `iter_N/meta.json` minus the
+launch time. It includes startup, every rollout and training step, and the saves; it excludes eval.
+For restarted runs, the downtime between launches is removed.
+
+**Reporting:**
+- Mean accuracy vs. hours (main plot) and vs. steps (secondary plot).
+- Headline numbers: best accuracy within a fixed budget T (e.g. the time `sync` needs for 500 steps),
+  and time to reach `sync`'s step-300 accuracy.
+- The async levels take more steps in the same time. Raise `--num-rollout` for them and cut at T.
+- ≥ 2–3 seeds per level.
+
+## Pre-flight checklist
+
+None of this has been run on GPUs yet. Do these before the main runs:
+
+1. **Start point.** Evaluate the SFT checkpoint itself in the eval container:
+   `EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
+   The six-set mean should be close to the SFT initialization's reasoning average in MRPD's table (47.3).
+2. **`strict` is really strict on multi-turn.** Both numbers must be exactly 0 from the first steps on.
+   miles verified this only on single-turn.
+   - `train/train_rollout_logprob_abs_diff`: trainer vs. prefill re-score.
+   - `rollout/decode_prefill/abs_diff_max`: the decode-path log-probs the sampler used vs. the prefill
+     re-score, logged by `retool_miles/metrics.py`.
+
+   If either is non-zero, `rollout/decode_prefill/turn*_token_diff_frac` shows which turn it starts
+   at, and `--no-strict-prefill-recompute` measures decode against the trainer directly.
+3. **`sync`.** `train_rollout_logprob_abs_diff` should be small and non-zero.
+4. **`one-step`.** The weight-version lag should be exactly 1.
+5. **`fully-async`.** Check the staleness distribution under `rollout/fully_async/*` (≤ N). Also check
+   that it runs at all: miles' fully-async e2e tests use Megatron, so **FSDP + fully-async has no
+   upstream test coverage**. Treat the first pilot of this level as that test.
+6. **Throughput.** If the SGLang logs show frequent KV retraction at 16k context, cap in-flight
+   requests with `--sglang-server-concurrency`. MRPD hit this; see the notes in its
+   `teacher_grpo_math.sh`.
+7. **Restarts.** The default `--no-save-optim` saves weights only. Resuming from such a checkpoint
+   silently resets Adam. Pass `--keep-optimizer` if interruptions are likely; otherwise restart a
+   failed run from scratch.
+
+## Long-horizon analysis
+
+- `--dump-rollouts` saves every step's rollouts. These are large; enable it only on analysis runs.
+  Each sample carries `metadata.turn_spans`, the position of every model turn in the response. Together
+  with `rollout_log_probs` and `weight_versions`, this gives mismatch, IS ratio and clip fraction per
+  turn and per token position, plus how many weight versions a single trajectory mixed.
+- Sweep the horizon: `--max-seq-len 8192/16384/32768` and `--max-tool-calls 4/8/16`. This shows
+  whether the effect of on-policyness grows with horizon.
