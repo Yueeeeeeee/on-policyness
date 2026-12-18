@@ -126,6 +126,10 @@ cd /work/on-policyness
 # the SFT checkpoint's tokenizer and chat template are identical to Qwen3-4B-Instruct-2507's
 QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 29 passed
 python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
+# miles' full argument parsing + validation, in-process (no Ray, no GPUs): catches what would otherwise
+# fail only after `ray job submit`. Run it for every level you are about to launch.
+for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
+python scripts/run_retool.py --level fully-async --staleness 4 --check-args
 ```
 
 ## Running the experiment

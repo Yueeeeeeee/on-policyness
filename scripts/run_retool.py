@@ -99,6 +99,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     wandb_project: str = "onpolicyness-retool"
     extra_args: str = ""
     dry_run: bool = False  # print the resolved train command and exit
+    # run miles' full argument parsing and validation in this process (no Ray, no GPUs) and exit
+    check_args: bool = False
 
     run_id: str = field(default_factory=command_utils.create_run_id)
 
@@ -167,7 +169,9 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         entropy_coef=0.0,
         eps_clip=args.eps_clip,
         eps_clip_high=args.eps_clip_high,
-        get_mismatch_metrics=True,
+        # No --get-mismatch-metrics: miles requires --custom-tis-function-path with it. Without it miles
+        # still logs train_rollout_logprob_abs_diff and the rollout->train KL whenever rollout log-probs
+        # exist, and --use-tis logs its own tis / tis_clipfrac / tis_abs.
         use_tis=args.correction == "tis",
         tis_clip=2.0 if args.correction == "tis" else None,
         use_rollout_logprobs=args.correction == "rollout-logprobs",
@@ -261,6 +265,32 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
     return train_args, env, train_script
 
 
+def _check_args(train_args: str, train_script: str) -> None:
+    """What the Ray job does first, without Ray: parse and validate the full command.
+
+    Our hooks (generate / reward / rollout log) must import here for their flags to register; an import
+    failure shows up as "unrecognized arguments: --retool-max-turns ...".
+    """
+    import sys
+
+    from miles.utils.arguments import parse_args
+
+    sys.path.insert(0, str(REPO_ROOT))
+    sys.argv = [train_script, *shlex.split(train_args)]
+    parsed = parse_args()
+    # hook flags live in the hook's own config; miles merges it into the rollout's args view at run time
+    retool = parsed.custom_generate_function_path.config
+    print(
+        f"OK: {train_script} global_batch_size={parsed.global_batch_size} colocate={parsed.colocate} "
+        f"fully_async={parsed.fully_async} max_weight_staleness={parsed.max_weight_staleness} "
+        f"use_tis={parsed.use_tis} use_rollout_logprobs={parsed.use_rollout_logprobs} "
+        f"true_on_policy_mode={parsed.true_on_policy_mode} "
+        f"recompute_logprobs_via_prefill={parsed.recompute_logprobs_via_prefill} "
+        f"retool_max_turns={retool.retool_max_turns} retool_max_tool_calls={retool.retool_max_tool_calls} "
+        f"max_seq_len={parsed.max_seq_len}"
+    )
+
+
 def _wandb_credentials_available() -> bool:
     if os.environ.get("WANDB_API_KEY"):
         return True
@@ -305,6 +335,9 @@ def main(args: ScriptArgs):
         print(train_script)
         print(json.dumps(env))
         print(train_args.replace(" --", " \\\n  --"))
+        return
+    if args.check_args:
+        _check_args(train_args, train_script)
         return
     _write_run_meta(args, train_args, train_script)
     U = args.create_backend()
