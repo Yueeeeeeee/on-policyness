@@ -122,8 +122,8 @@ These are the launcher's default paths. Override them with `--hf-checkpoint`, `-
 
 ```bash
 cd /work/on-policyness
-hf download Qwen/Qwen3-4B-Instruct-2507 --include "tokenizer*" "vocab.json" "merges.txt" --local-dir /tmp/qwen3_tok
-QWEN3_TOKENIZER_DIR=/tmp/qwen3_tok python -m pytest -q          # expect 29 passed
+# the SFT checkpoint's tokenizer and chat template are identical to Qwen3-4B-Instruct-2507's
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 29 passed
 python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
 ```
 
