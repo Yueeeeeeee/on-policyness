@@ -161,8 +161,10 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         # retool_miles.metrics compares the two every step.
         sample.metadata[DECODE_LOGPROBS_KEY] = np.asarray(sample.rollout_log_probs, dtype=np.float64)
     sample.metadata.update(
+        # Not "round_number": miles turns that key into multi_turn_metric/* with numpy scalars that its
+        # event logger cannot serialize (PydanticSerializationError at the first train step).
+        # retool_miles.metrics logs the same statistics instead.
         tool_call_count=state["tool_calls"],
-        round_number=state["tool_calls"],
         num_turns=state["turns"],
         end_reason=state["end"],
         # Response-relative [start, end) of every model turn, for per-turn mismatch / staleness analysis.

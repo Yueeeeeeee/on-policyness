@@ -83,7 +83,35 @@ def compute_decode_prefill_metrics(samples) -> dict[str, float]:
     return out
 
 
+def compute_multi_turn_metrics(samples) -> dict[str, float]:
+    """Tool-use shape of the batch, as plain Python floats (logged under rollout/retool/)."""
+    metas = [s.metadata for s in samples if s.metadata and "num_turns" in s.metadata]
+    if not metas:
+        return {}
+    calls = [float(m.get("tool_call_count", 0)) for m in metas]
+    turns = [float(m["num_turns"]) for m in metas]
+    lengths = [float(s.response_length) for s in samples if s.metadata and "num_turns" in s.metadata]
+    out = {
+        "retool/tool_calls_mean": sum(calls) / len(calls),
+        "retool/tool_calls_max": max(calls),
+        "retool/tool_calls_min": min(calls),
+        "retool/turns_mean": sum(turns) / len(turns),
+        "retool/turns_max": max(turns),
+        "retool/trajectory_tokens_mean": sum(lengths) / len(lengths),
+        "retool/trajectory_tokens_max": max(lengths),
+    }
+    reasons: dict[str, int] = {}
+    for m in metas:
+        reasons[m.get("end_reason", "unknown")] = reasons.get(m.get("end_reason", "unknown"), 0) + 1
+    for reason, n in reasons.items():
+        out[f"retool/end_reason/{reason}"] = n / len(metas)
+    return out
+
+
 def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_time) -> bool:
+    multi_turn = compute_multi_turn_metrics(samples)
+    if multi_turn and rollout_extra_metrics is not None:
+        rollout_extra_metrics.update({f"rollout/{k}": v for k, v in multi_turn.items()})
     metrics = compute_decode_prefill_metrics(samples)
     if metrics:
         if rollout_extra_metrics is None:

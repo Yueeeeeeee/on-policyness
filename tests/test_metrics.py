@@ -42,3 +42,25 @@ def test_hook_merges_into_rollout_metrics_and_keeps_default_logging():
 def test_no_stash_no_metrics():
     s = SimpleNamespace(metadata={}, rollout_log_probs=[-0.1], loss_mask=[1])
     assert compute_decode_prefill_metrics([s]) == {}
+
+
+def test_multi_turn_metrics_are_plain_floats():
+    import json
+
+    from retool_miles.metrics import compute_multi_turn_metrics
+
+    samples = [
+        SimpleNamespace(metadata={"num_turns": 3, "tool_call_count": 2, "end_reason": "answer"}, response_length=900),
+        SimpleNamespace(metadata={"num_turns": 1, "tool_call_count": 0, "end_reason": "context"}, response_length=100),
+    ]
+    m = compute_multi_turn_metrics(samples)
+    assert m["retool/tool_calls_mean"] == 1.0 and m["retool/turns_max"] == 3.0
+    assert m["retool/end_reason/answer"] == 0.5
+    assert all(type(v) is float for v in m.values())
+    json.dumps(m)  # what miles' event logger needs
+
+
+def test_generate_does_not_emit_round_number():
+    # miles turns metadata["round_number"] into numpy scalars its logger cannot serialize
+    src = open("retool_miles/generate_retool.py").read()
+    assert "round_number=" not in src
