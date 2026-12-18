@@ -20,6 +20,10 @@ MRPD_ROOT=${MRPD_ROOT:?"set MRPD_ROOT to a checkout of github.com/Yueeeeeeee/MRP
 MILES_ROOT=${MILES_ROOT:-/root/miles}
 ORIGIN_HF_DIR=${ORIGIN_HF_DIR:-/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT}
 KEEP_HF=${KEEP_HF:-0}
+# MRPD's eval sandbox inherits this environment. Without it, OpenBLAS reserves per-core buffers at
+# import and the child's 4 GB RLIMIT_AS turns every later allocation (any sympy call) into MemoryError
+# on many-core nodes. Same setting as the training sandbox (retool_miles/sandbox.py).
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export DATASETS=${DATASETS:-"aime24 aime25 amc23 minerva_math olympiadbench math500"}
 
 shopt -s nullglob

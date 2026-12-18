@@ -93,6 +93,19 @@ DANGEROUS_PATTERNS = [
     r"__\w+__",
 ]
 
+# The wrapper imports numpy/sympy and only then caps the address space at 4 GB (RLIMIT_AS, as MRPD does).
+# On a many-core node OpenBLAS/OpenMP reserve per-thread buffers at import, so the child can already sit
+# near or above 4 GB of *virtual* memory and every later allocation fails with MemoryError (e.g. any
+# sympy.solve). One thread per child avoids that, and 128 concurrent children should not each spawn a
+# thread per core anyway.
+SINGLE_THREAD_ENV = {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+}
+
 _SEMAPHORE: asyncio.Semaphore | None = None
 _SEMAPHORE_SIZE = int(os.environ.get("RETOOL_SANDBOX_CONCURRENCY", "128"))
 
@@ -234,6 +247,7 @@ class PythonSession:
             env["PYTHONUNBUFFERED"] = "1"
             # Keep the child off the GPUs it would otherwise inherit from the rollout actor.
             env["CUDA_VISIBLE_DEVICES"] = ""
+            env.update(SINGLE_THREAD_ENV)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     self.python,

@@ -24,6 +24,12 @@ def test_state_persists_only_for_successful_cells():
     assert "not defined" in run(s.run("print(b)"))
 
 
+def test_child_is_single_threaded_blas():
+    # `os` is not whitelisted, so go below the safety check
+    script = build_wrapped_code("", "import os\nprint(os.environ['OPENBLAS_NUM_THREADS'], os.environ['OMP_NUM_THREADS'])")
+    assert run(PythonSession()._execute(script)) == ("ok", "1 1")
+
+
 def test_safety():
     assert not check_code_safety("import os")[0]
     assert not check_code_safety("import requests")[0]

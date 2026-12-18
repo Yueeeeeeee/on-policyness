@@ -230,7 +230,10 @@ For restarted runs, the downtime between launches is removed.
 None of this has been run on GPUs yet. Do these before the main runs:
 
 1. **Start point.** Evaluate the SFT checkpoint itself in the eval container:
-   `EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
+   `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
+   The thread limits matter: on a many-core node, without them the sandbox's 4 GB address-space cap
+   turns every sympy call into `MemoryError`. `eval_checkpoints.sh` and the training sandbox set them
+   already.
    The six-set mean should be close to the SFT initialization's reasoning average in MRPD's table (47.3).
 2. **`strict` is really strict on multi-turn.** Both numbers must be exactly 0 from the first steps on.
    miles verified this only on single-turn.
