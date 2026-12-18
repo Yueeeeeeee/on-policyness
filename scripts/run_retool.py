@@ -246,18 +246,29 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         custom_rollout_log_function_path="retool_miles.metrics.log_rollout_data",
     )
     wandb = ""
-    if key := os.environ.get("WANDB_API_KEY"):
+    if _wandb_credentials_available():
+        # No --wandb-key: miles would print it in the job command and logs. wandb.init() finds the
+        # credentials itself (`wandb login` -> ~/.netrc, which Ray workers on this node read too).
         wandb = _flags(
             use_wandb=True,
             wandb_project=args.wandb_project,
             wandb_group=args.exp_name,
-            wandb_key=key,
             disable_wandb_random_suffix=True,
         )
 
     # strict's plan comes after the shared flags so its kernel choices win where they overlap.
     train_args = ckpt + rollout + algo + optim + sglang + backend + placement + misc + wandb + strict + args.extra_args
     return train_args, env, train_script
+
+
+def _wandb_credentials_available() -> bool:
+    if os.environ.get("WANDB_API_KEY"):
+        return True
+    netrc = Path(os.environ.get("NETRC", Path.home() / ".netrc"))
+    try:
+        return "api.wandb.ai" in netrc.read_text()
+    except OSError:
+        return False
 
 
 @dataclass

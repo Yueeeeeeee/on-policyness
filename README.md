@@ -112,7 +112,8 @@ git clone https://github.com/Yueeeeeeee/MRPD /work/MRPD    # only its eval harne
 hf download baohao/Math_Qwen3-4B-Instruct-2507_SFT --local-dir /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT
 hf download baohao/math-train --repo-type dataset --local-dir /work/data/math-train   # -> train.jsonl
 
-export WANDB_API_KEY=...                                  # optional; without it nothing is logged to W&B
+wandb login        # optional; stores the key in ~/.netrc. Without credentials nothing is logged to W&B.
+                   # Do not pass the key on the command line: miles prints the job command in its logs.
 ```
 
 These are the launcher's default paths. Override them with `--hf-checkpoint`, `--prompt-data` and
@@ -131,12 +132,33 @@ python scripts/run_retool.py --level strict --dry-run             # inspect the 
 
 ```bash
 cd /work/on-policyness
-python scripts/run_retool.py --level strict
-python scripts/run_retool.py --level sync
-python scripts/run_retool.py --level one-step    --actor-gpus 4
-python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2   # and 4, 8
+mkdir -p /work/logs
+python scripts/run_retool.py --level strict 2>&1 | tee /work/logs/strict_s1234.log
+python scripts/run_retool.py --level sync   2>&1 | tee /work/logs/sync_s1234.log
+python scripts/run_retool.py --level one-step    --actor-gpus 4 2>&1 | tee /work/logs/one-step_s1234.log
+python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2 2>&1 | tee /work/logs/fa2_s1234.log  # and 4, 8
 # repeat each with --seed 1 / 2 / 3
 ```
+
+The launcher streams the Ray job's output. If a run fails, the launcher's last lines are only a
+`CalledProcessError` from `ray job submit`. The actual error is earlier in the stream:
+
+```bash
+grep -n -m 5 -E "Traceback|Error|error:" /work/logs/strict_s1234.log
+ray job list --address http://127.0.0.1:8265             # then: ray job logs <submission_id> --address ...
+```
+
+**Why the async levels take `--actor-gpus`.** All four levels use the same 8 GPUs; only how they are
+shared differs.
+- `strict` and `sync` colocate: trainer and engines time-share all 8 GPUs, so there is nothing to split.
+- The async levels cannot colocate in this miles: `train_async.py` requires `--fully-async` for
+  colocation, and `--fully-async --colocate` rejects FSDP. Generation and training run concurrently on
+  disjoint GPUs, so the node must be split. `--actor-gpus A` gives A GPUs to the trainer and 8−A to the
+  SGLang engines.
+
+The split is part of what an async system costs, not an extra resource, but it is a tuning knob the
+sync levels do not have. Tuning it for async and not for sync would favour async. See the protocol
+below for how it is chosen.
 
 Each run writes to `/work/runs/onpolicyness/<level>_<correction>_s<seed>/`:
 - `run_meta.json`: launch time and the full command;
@@ -210,9 +232,14 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 
 **What varies is exactly what is being compared:**
 - `strict` pays for deterministic kernels and the prefill re-scoring.
-- The async levels split the node between trainer and rollout. Pick `--actor-gpus` for each async
-  level with a ~10-step pilot, so that neither side waits on the other, and report the split.
-  MRPD used 2 train / 6 rollout on A100s.
+- The async levels split the node between trainer and rollout. Choose the split with the same small
+  budget for every async level, so the knob does not quietly favour one of them:
+  - run a ~10-step pilot at `--actor-gpus 2`, `4` and `6`;
+  - keep the split with the lowest seconds per step;
+  - report all pilot numbers;
+  - count the pilots' GPU-hours as tuning cost when comparing against `sync`, which needs none.
+
+  MRPD's async runs were rollout-bound and used 2 train / 6 rollout on A100s.
 
 **Wall-clock definition.** Wall-clock at step N is the save timestamp in `iter_N/meta.json` minus the
 launch time. It includes startup, every rollout and training step, and the saves; it excludes eval.
