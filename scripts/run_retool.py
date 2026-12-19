@@ -99,6 +99,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     keep_optimizer: bool = False  # True makes runs resumable at ~4x the checkpoint size
     dump_rollouts: bool = False  # per-step rollout dumps for per-turn mismatch/staleness analysis (large)
     wandb_project: str = "onpolicyness-retool"
+    # auto: on when credentials are found (WANDB_API_KEY or `wandb login`, wandb.ai or self-hosted);
+    # on: always (fail loudly in the job if credentials are missing); off: never
+    wandb: Literal["auto", "on", "off"] = "auto"
     extra_args: str = ""
     dry_run: bool = False  # print the resolved train command and exit
     # run miles' full argument parsing and validation in this process (no Ray, no GPUs) and exit
@@ -252,7 +255,18 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         custom_rollout_log_function_path="retool_miles.metrics.log_rollout_data",
     )
     wandb = ""
-    if _wandb_credentials_available():
+    found, reason = _wandb_status()
+    if args.wandb == "off":
+        enabled, why = False, "--wandb off"
+    elif args.wandb == "on":
+        enabled, why = True, f"--wandb on ({reason})"
+    else:
+        enabled, why = found, reason
+    print(f"[run_retool] W&B {'ENABLED' if enabled else 'DISABLED'}: {why}", flush=True)
+    if enabled and (base := _wandb_base_url()):
+        # self-hosted server: make sure the job's workers talk to it (the URL is not a secret)
+        env["WANDB_BASE_URL"] = base
+    if enabled:
         # No --wandb-key: miles would print it in the job command and logs. wandb.init() finds the
         # credentials itself (`wandb login` -> ~/.netrc, which Ray workers on this node read too).
         wandb = _flags(
@@ -293,14 +307,37 @@ def _check_args(train_args: str, train_script: str) -> None:
     )
 
 
-def _wandb_credentials_available() -> bool:
+def _wandb_base_url() -> str | None:
+    """The W&B server: WANDB_BASE_URL, else what `wandb login --host ...` stored, else None (wandb.ai)."""
+    if url := os.environ.get("WANDB_BASE_URL"):
+        return url
+    settings = Path(os.environ.get("WANDB_CONFIG_DIR", Path.home() / ".config" / "wandb")) / "settings"
+    try:
+        for line in settings.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "base_url" and value.strip():
+                return value.strip()
+    except OSError:
+        pass
+    return None
+
+
+def _wandb_status() -> tuple[bool, str]:
+    """Whether W&B credentials exist, and why. Works for wandb.ai and self-hosted servers."""
     if os.environ.get("WANDB_API_KEY"):
-        return True
+        return True, "WANDB_API_KEY is set"
     netrc = Path(os.environ.get("NETRC", Path.home() / ".netrc"))
     try:
-        return "api.wandb.ai" in netrc.read_text()
+        text = netrc.read_text()
     except OSError:
-        return False
+        return False, f"no WANDB_API_KEY and no {netrc}; run `wandb login` (add --host for a self-hosted server)"
+    hosts = [tok for line in text.splitlines() if (parts := line.split()) and parts[0] == "machine" for tok in parts[1:2]]
+    base = _wandb_base_url()
+    base_host = base.split("://", 1)[-1].split("/", 1)[0] if base else None
+    for host in hosts:
+        if "wandb" in host or host == base_host:
+            return True, f"~/.netrc has credentials for {host}"
+    return False, f"{netrc} has no W&B entry (hosts: {hosts or 'none'}); run `wandb login` (add --host if self-hosted)"
 
 
 @dataclass

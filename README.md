@@ -112,8 +112,10 @@ git clone https://github.com/Yueeeeeeee/MRPD /work/MRPD    # only its eval harne
 hf download baohao/Math_Qwen3-4B-Instruct-2507_SFT --local-dir /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT
 hf download baohao/math-train --repo-type dataset --local-dir /work/data/math-train   # -> train.jsonl
 
-wandb login        # optional; stores the key in ~/.netrc. Without credentials nothing is logged to W&B.
-                   # Do not pass the key on the command line: miles prints the job command in its logs.
+wandb login                       # wandb.ai; self-hosted: wandb login --host https://<your-server>
+# Stores the key in ~/.netrc (and the host in ~/.config/wandb/settings). Do not pass the key on the
+# command line: miles prints the job command in its logs. The launcher prints
+# "[run_retool] W&B ENABLED/DISABLED: <reason>" at start; --wandb on|off overrides the detection.
 ```
 
 These are the launcher's default paths. Override them with `--hf-checkpoint`, `--prompt-data` and
