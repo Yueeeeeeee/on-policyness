@@ -99,9 +99,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     keep_optimizer: bool = False  # True makes runs resumable at ~4x the checkpoint size
     dump_rollouts: bool = False  # per-step rollout dumps for per-turn mismatch/staleness analysis (large)
     wandb_project: str = "onpolicyness-retool"
-    # auto: on when credentials are found (WANDB_API_KEY or `wandb login`, wandb.ai or self-hosted);
-    # on: always (fail loudly in the job if credentials are missing); off: never
-    wandb: Literal["auto", "on", "off"] = "auto"
+    # on (default): log to W&B; credentials come from `wandb login` or WANDB_API_KEY and are never put
+    # on the command line. off: no W&B.
+    wandb: Literal["on", "off"] = "on"
     extra_args: str = ""
     dry_run: bool = False  # print the resolved train command and exit
     # run miles' full argument parsing and validation in this process (no Ray, no GPUs) and exit
@@ -255,14 +255,21 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         custom_rollout_log_function_path="retool_miles.metrics.log_rollout_data",
     )
     wandb = ""
+    # On unless --wandb off. The local credential check only informs: where wandb keeps credentials
+    # and which host it defaults to change between versions, and a run that silently logs nothing is
+    # worse than one that fails at wandb.init() with "API key not configured".
     found, reason = _wandb_status()
-    if args.wandb == "off":
-        enabled, why = False, "--wandb off"
-    elif args.wandb == "on":
-        enabled, why = True, f"--wandb on ({reason})"
+    enabled = args.wandb == "on"
+    if enabled:
+        print(f"[run_retool] W&B ENABLED (credential check: {reason})", flush=True)
+        if not found:
+            print(
+                "[run_retool] WARNING: no W&B credentials found locally; if the job fails at wandb.init, "
+                "run `wandb login` in this container, or pass --wandb off",
+                flush=True,
+            )
     else:
-        enabled, why = found, reason
-    print(f"[run_retool] W&B {'ENABLED' if enabled else 'DISABLED'}: {why}", flush=True)
+        print("[run_retool] W&B DISABLED (--wandb off)", flush=True)
     if enabled and (base := _wandb_base_url()):
         # self-hosted server: make sure the job's workers talk to it (the URL is not a secret)
         env["WANDB_BASE_URL"] = base
@@ -335,7 +342,8 @@ def _wandb_status() -> tuple[bool, str]:
     base = _wandb_base_url()
     base_host = base.split("://", 1)[-1].split("/", 1)[0] if base else None
     for host in hosts:
-        if "wandb" in host or host == base_host:
+        # W&B's public cloud is api.forge.coreweave.com since wandb 0.3x (formerly api.wandb.ai)
+        if "wandb" in host or "forge.coreweave.com" in host or host == base_host:
             return True, f"~/.netrc has credentials for {host}"
     return False, f"{netrc} has no W&B entry (hosts: {hosts or 'none'}); run `wandb login` (add --host if self-hosted)"
 

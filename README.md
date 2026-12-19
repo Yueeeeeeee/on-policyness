@@ -112,10 +112,10 @@ git clone https://github.com/Yueeeeeeee/MRPD /work/MRPD    # only its eval harne
 hf download baohao/Math_Qwen3-4B-Instruct-2507_SFT --local-dir /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT
 hf download baohao/math-train --repo-type dataset --local-dir /work/data/math-train   # -> train.jsonl
 
-wandb login                       # wandb.ai; self-hosted: wandb login --host https://<your-server>
-# Stores the key in ~/.netrc (and the host in ~/.config/wandb/settings). Do not pass the key on the
-# command line: miles prints the job command in its logs. The launcher prints
-# "[run_retool] W&B ENABLED/DISABLED: <reason>" at start; --wandb on|off overrides the detection.
+wandb login        # W&B cloud (api.forge.coreweave.com since wandb 0.3x); a private server: --host <url>
+# Stores the key in ~/.netrc. Do not pass the key on the command line: miles prints the job command
+# in its logs. W&B is on by default (--wandb off to disable). The launcher prints what it found; if
+# there are no credentials, the job fails at wandb.init instead of silently logging nothing.
 ```
 
 These are the launcher's default paths. Override them with `--hf-checkpoint`, `--prompt-data` and
