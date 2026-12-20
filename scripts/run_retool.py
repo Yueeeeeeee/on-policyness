@@ -20,6 +20,15 @@ changes:
 
 The off-policy correction (--correction, default rollout-logprobs) is held fixed across levels. Under
 `strict` the trainer's and the engine's log-probs are bitwise equal, so all three choices coincide there.
+
+Megatron branch (--backend megatron): BF16 vs FP8 rollout x sync vs async. FP8 rollout is only
+available on Megatron (FSDP rejects FP8 checkpoints and does not quantize at weight sync). SGLang loads
+the block-wise FP8 checkpoint (scripts/prepare_megatron.py makes it), the trainer stays BF16 from the
+torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
+
+    python scripts/run_retool.py --backend megatron --level sync
+    python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
+    python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ from typing import Literal
 
 import typer
 
-from miles.true_on_policy import build_true_on_policy_launch_plan
+from miles.true_on_policy import build_true_on_policy_launch_plan, get_megatron_model_type
 from miles.utils.external_utils import command_utils
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +71,16 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # async levels only: trainer GPUs; the rest serve rollout. Tune per level with a short pilot
     # (watch the trainer's wait time vs the buffer) and report the split you used.
     actor_gpus: int = 4
+
+    # fsdp: the four on-policyness levels. megatron: the precision branch (bf16 / fp8 rollout).
+    backend: Literal["fsdp", "megatron"] = "fsdp"
+    rollout_precision: Literal["bf16", "fp8"] = "bf16"
+    # megatron only: BF16 trainer weights (torch_dist) and the FP8 copy SGLang serves for fp8 rollout;
+    # both made by scripts/prepare_megatron.py
+    ref_load: str = "/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT_torch_dist"
+    fp8_checkpoint: str = "/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT-FP8"
+    megatron_tp: int = 2  # as MRPD's Qwen3-4B preset and miles' Qwen3-4B FP8 recipe
+    megatron_max_tokens_per_gpu: int = 16384  # with TP2 a whole 16k trajectory fits one micro-batch
 
     # /work is the host directory mounted into the container (see README)
     hf_checkpoint: str = "/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT"
@@ -110,8 +129,15 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = field(default_factory=command_utils.create_run_id)
 
     def __post_init__(self):
+        if self.backend == "megatron":
+            assert self.level != "strict", "strict (true on-policy) needs --backend fsdp in this miles"
+        if self.rollout_precision == "fp8":
+            assert self.backend == "megatron", "fp8 rollout needs --backend megatron (FSDP cannot quantize at sync)"
         if not self.exp_name:
             tag = f"fully-async-n{self.staleness}" if self.level == "fully-async" else self.level
+            if self.backend == "megatron":
+                # e.g. mg-sync-fp8_rollout-logprobs_s1234; FSDP names stay as they were
+                tag = f"mg-{tag}-{self.rollout_precision}"
             self.exp_name = f"{tag}_{self.correction}_s{self.seed}"
         if self.level in ("one-step", "fully-async"):
             assert 0 < self.actor_gpus < self.num_gpus_per_node, "actor_gpus must leave GPUs for rollout"
@@ -136,12 +162,19 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
     save_dir = f"{args.save_root}/{args.exp_name}"
     colocated = args.level in ("strict", "sync")
 
+    megatron = args.backend == "megatron"
     ckpt = _flags(
-        hf_checkpoint=args.hf_checkpoint,
+        # what SGLang serves (and, on FSDP, what the trainer starts from); fp8 rollout serves the FP8 copy
+        hf_checkpoint=args.fp8_checkpoint if args.rollout_precision == "fp8" else args.hf_checkpoint,
+        # Megatron starts from the BF16 torch_dist weights when --load holds no checkpoint yet
+        ref_load=args.ref_load if megatron else None,
         save=save_dir,
         load=save_dir,  # resume in place if the run is restarted
         save_interval=args.save_interval,
         no_save_optim=not args.keep_optimizer,
+        # Megatron: a BF16 HF export at every save, evaluated as-is (its .complete marker is the
+        # wall-clock stamp). FSDP saves iter_N/{model,meta.json}, converted at eval time.
+        save_hf=f"{save_dir}/hf/rollout_{{rollout_id:07d}}" if megatron else None,
     )
 
     rollout = _flags(
@@ -201,14 +234,37 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         sglang_server_concurrency=args.sglang_server_concurrency or None,
     )
 
-    backend = _flags(
-        train_backend="fsdp",
-        attn_implementation=args.attn_implementation,
-        gradient_checkpointing=True,
-        use_dynamic_batch_size=True,
-        max_tokens_per_gpu=args.max_tokens_per_gpu,
-        update_weight_buffer_size=512 * 1024 * 1024,
-    )
+    if megatron:
+        # MRPD's Qwen3-4B preset / miles' run-qwen3-4b-fp8.sh, with the trainer forward in BF16 either way
+        backend = _flags(
+            train_backend="megatron",
+            tensor_model_parallel_size=args.megatron_tp,
+            sequence_parallel=args.megatron_tp > 1,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+            expert_model_parallel_size=1,
+            expert_tensor_parallel_size=1,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=1,
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=args.megatron_max_tokens_per_gpu,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            accumulate_allreduce_grads_in_fp32=True,
+            attention_softmax_in_fp32=True,
+            attention_backend="flash",
+            update_weight_buffer_size=512 * 1024 * 1024,
+        )
+    else:
+        backend = _flags(
+            train_backend="fsdp",
+            attn_implementation=args.attn_implementation,
+            gradient_checkpointing=True,
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=args.max_tokens_per_gpu,
+            update_weight_buffer_size=512 * 1024 * 1024,
+        )
 
     if colocated:
         placement = _flags(
@@ -288,18 +344,37 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
     return train_args, env, train_script
 
 
-def _check_args(train_args: str, train_script: str) -> None:
+def _check_args(train_args: str, train_script: str, megatron_model_type: str | None = None) -> None:
     """What the Ray job does first, without Ray: parse and validate the full command.
 
     Our hooks (generate / reward / rollout log) must import here for their flags to register; an import
-    failure shows up as "unrecognized arguments: --retool-max-turns ...".
+    failure shows up as "unrecognized arguments: --retool-max-turns ...". On Megatron the model
+    architecture flags are prepended exactly as miles' launcher does.
     """
     import sys
 
     from miles.utils.arguments import parse_args
+    from miles.utils.external_utils.model_args_utils import load_model_args
 
     sys.path.insert(0, str(REPO_ROOT))
-    sys.argv = [train_script, *shlex.split(train_args)]
+    if megatron_model_type:
+        import torch
+
+        # miles' launcher sets this for every Megatron job (command_utils.train_env_vars); TP > 1 requires it
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+
+        if not torch.cuda.is_available():
+            # Megatron's validate_args asks the GPU architecture when TP > 1. Off-GPU (a laptop), answer
+            # as an H100 (sm90) so the rest of the validation still runs; on the cluster this is skipped.
+            from megatron.training.utils import common_utils
+
+            common_utils.get_device_arch_version = lambda: 9
+            import megatron.training.arguments as megatron_arguments
+
+            if hasattr(megatron_arguments, "get_device_arch_version"):
+                megatron_arguments.get_device_arch_version = lambda: 9
+    model_args = shlex.split(load_model_args(megatron_model_type)) if megatron_model_type else []
+    sys.argv = [train_script, *model_args, *shlex.split(train_args)]
     parsed = parse_args()
     # hook flags live in the hook's own config; miles merges it into the rollout's args view at run time
     retool = parsed.custom_generate_function_path.config
@@ -310,7 +385,8 @@ def _check_args(train_args: str, train_script: str) -> None:
         f"true_on_policy_mode={parsed.true_on_policy_mode} "
         f"recompute_logprobs_via_prefill={parsed.recompute_logprobs_via_prefill} "
         f"retool_max_turns={retool.retool_max_turns} retool_max_tool_calls={retool.retool_max_tool_calls} "
-        f"max_seq_len={parsed.max_seq_len}"
+        f"max_seq_len={parsed.max_seq_len} train_backend={parsed.train_backend} "
+        f"hf_checkpoint={parsed.hf_checkpoint} save_hf={parsed.save_hf}"
     )
 
 
@@ -378,20 +454,22 @@ def _write_run_meta(args: ScriptArgs, train_args: str, train_script: str) -> Non
 @command_utils.dataclass_cli
 def main(args: ScriptArgs):
     train_args, env, train_script = build_train_args(args)
+    # Megatron needs the architecture flags; miles' launcher splices them in from this model type
+    megatron_model_type = get_megatron_model_type(args.model_name) if args.backend == "megatron" else None
     if args.dry_run:
-        print(train_script)
+        print(train_script, f"megatron_model_type={megatron_model_type}")
         print(json.dumps(env))
         print(train_args.replace(" --", " \\\n  --"))
         return
     if args.check_args:
-        _check_args(train_args, train_script)
+        _check_args(train_args, train_script, megatron_model_type)
         return
     _write_run_meta(args, train_args, train_script)
     U = args.create_backend()
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
-        megatron_model_type=None,
+        megatron_model_type=megatron_model_type,
         train_script=train_script,
         extra_env_vars=env,
         extra_python_paths=(str(REPO_ROOT),),

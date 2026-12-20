@@ -55,7 +55,8 @@ retool_miles/
   reward.py           --custom-rm-path
   metrics.py          --custom-rollout-log-function-path: per-step decode-vs-prefill log-prob check
 scripts/
-  run_retool.py         one launcher for all four levels (--dry-run prints the full command)
+  run_retool.py         one launcher for all four levels and the Megatron FP8 branch (--dry-run, --check-args)
+  prepare_megatron.py   SFT ckpt -> BF16 torch_dist (trainer) + block-wise FP8 HF copy (SGLang), Megatron branch only
   eval_checkpoints.sh   FSDP ckpt -> HF -> MRPD's eval harness, for every saved step
   collect_wallclock.py  joins eval results with wall-clock; table, CSV, plot
 tests/                  29 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
@@ -189,6 +190,62 @@ Alternatives, kept for ablations:
 - `tis`: clip against the trainer's current policy, then weight by π_trainer/π_rollout truncated at
   2.0 (decoupled-PPO form).
 - `none`: ratio against the trainer's recompute; staleness is left uncorrected.
+
+## Megatron branch: FP8 rollout × sync / async
+
+FP8 rollout runs only on Megatron:
+- in miles `8c1b4fc`, FSDP rejects FP8 checkpoints and never quantizes at weight sync;
+- slime has removed FSDP altogether (#1664), and its FP8 path is Megatron-only too.
+
+So this branch is its own 2×2, compared within itself:
+
+| `--backend megatron` | `--level sync` | `--level one-step` |
+|---|---|---|
+| `--rollout-precision bf16` | baseline | staleness only |
+| `--rollout-precision fp8` | precision mismatch only | both |
+
+It answers three questions:
+- the cost of FP8 rollout (BF16 vs. FP8 under sync);
+- whether the async trend reproduces on a second trainer (BF16 row);
+- whether precision mismatch and staleness compound (the FP8 one-step cell).
+
+`strict` is not in this branch.
+
+**How FP8 rollout works.** SGLang serves a block-wise FP8 copy of the SFT checkpoint (e4m3, 128×128
+blocks, the layout of Qwen's own Qwen3-4B-FP8). The trainer stays BF16 from a torch_dist copy. Every
+weight sync re-quantizes the trainer's BF16 weights into the same FP8 blocks (miles'
+`quantizer_fp8.py`). This is mode 1 in miles' low-precision guide, with Qwen3-4B as its reference recipe.
+
+Everything else matches the FSDP branch: recipe, `--correction rollout-logprobs`, 8 GPUs, TP=1
+rollout engines, offline eval and the wall-clock definition. Megatron itself runs at TP=2, as in MRPD's
+Qwen3-4B preset.
+
+```bash
+# once: BF16 torch_dist for the trainer, block-wise FP8 HF copy for SGLang (both next to the SFT ckpt)
+python scripts/prepare_megatron.py
+
+for p in bf16 fp8; do
+  python scripts/run_retool.py --backend megatron --level sync     --rollout-precision $p --check-args
+  python scripts/run_retool.py --backend megatron --level one-step --rollout-precision $p --check-args
+done
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_s1234.log
+# then: --rollout-precision fp8, and --level one-step --actor-gpus <split> for both precisions
+```
+
+Run directories are named `mg-<level>-<precision>_<correction>_s<seed>`.
+
+**Checkpoints and eval.** Each save writes a BF16 HF export to `<run>/hf/rollout_<id>`. The export
+copies `config.json` from `--hf-checkpoint`, which for FP8 runs is the FP8 copy. `eval_checkpoints.sh`
+therefore serves each export with the BF16 SFT config, so every arm is evaluated as the BF16 model it
+trained. Results are labelled by optimizer steps (`eval/iter_<id+1>`), like the FSDP branch, and
+`collect_wallclock.py` reports `backend` and `rollout_precision` columns.
+
+**What to check on the first FP8 steps.**
+- `train_rollout_logprob_abs_diff` should be clearly larger than in `mg-sync-bf16`; that gap is the
+  precision mismatch being studied.
+- `pg_clipfrac` should not run away.
+- Rewards should keep improving across steps. If they do not, the weight sync may not be reaching the
+  FP8 engines.
 
 ## Evaluation
 

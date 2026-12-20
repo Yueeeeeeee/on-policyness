@@ -30,10 +30,15 @@ def _launch_times(run: Path) -> list[float]:
     return sorted(launch["launch_time"] for launch in json.loads(meta.read_text())["launches"])
 
 
-def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
-    """(optimizer steps done, save timestamp, iter dir) of every finished FSDP checkpoint.
+ROLLOUT_RE = re.compile(r"rollout_(\d+)$")
 
-    miles' FSDP checkpointer writes iter_N/meta.json last, with the wall-clock time of the save.
+
+def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
+    """(optimizer steps done, save timestamp, label) of every finished checkpoint.
+
+    FSDP: miles writes iter_N/meta.json last, with the wall-clock time of the save (N = steps done).
+    Megatron: --save-hf writes hf/rollout_R and then its .complete marker (R + 1 steps done).
+    The label is <run>/iter_<steps>, the name eval_checkpoints.sh files results under for both.
     """
     out = []
     for meta in run.glob("iter_*/meta.json"):
@@ -42,6 +47,11 @@ def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
             continue
         timestamp = json.loads(meta.read_text()).get("timestamp") or meta.stat().st_mtime
         out.append((int(match.group(1)), float(timestamp), meta.parent))
+    for marker in run.glob("hf/rollout_*/.complete"):
+        match = ROLLOUT_RE.search(marker.parent.name)
+        if match:
+            steps = int(match.group(1)) + 1
+            out.append((steps, marker.stat().st_mtime, run / f"iter_{steps:07d}"))
     return sorted(out)
 
 
@@ -112,6 +122,8 @@ def main() -> None:
                     "level": meta.get("level", ""),
                     "staleness": meta.get("staleness", "") if meta.get("level") == "fully-async" else "",
                     "correction": meta.get("correction", ""),
+                    "backend": meta.get("backend", "fsdp"),
+                    "rollout_precision": meta.get("rollout_precision", "bf16"),
                     "step": step,
                     "hours": round(wall.get(step, float("nan")) / 3600, 4),
                     **scores,
@@ -122,7 +134,7 @@ def main() -> None:
 
     if not rows:
         sys.exit("no evaluated checkpoints found")
-    columns = ["run", "level", "staleness", "correction", "step", "hours", *sorted(datasets), "mean", "max_timeout_rate"]
+    columns = ["run", "level", "staleness", "correction", "backend", "rollout_precision", "step", "hours", *sorted(datasets), "mean", "max_timeout_rate"]
     rows.sort(key=lambda r: (r["run"], r["step"]))
 
     width = max(len(r["run"]) for r in rows)
