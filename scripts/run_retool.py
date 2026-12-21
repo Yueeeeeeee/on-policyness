@@ -28,7 +28,10 @@ torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
 
     python scripts/run_retool.py --backend megatron --level sync
     python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
-    python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8
+    python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8 --actor-gpus 4
+
+Run directories: <level>[-a<actor_gpus> for async]_<correction>_s<seed>, prefixed mg- and suffixed with
+the rollout precision on Megatron, e.g. one-step-a4_rollout-logprobs_s1234, mg-one-step-a4-fp8_...
 """
 
 from __future__ import annotations
@@ -91,7 +94,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     exp_name: str = ""
 
     # --- recipe (MRPD teacher_grpo_math.sh) ---
-    num_rollout: int = 500
+    # 0 -> 300 for strict / sync (3 epochs; their wall-clock at 300 steps sets the budget T) and 500 for
+    # the async levels, which take more steps in the same time and are cut at T. The LR is constant, so
+    # this only decides when a run stops.
+    num_rollout: int = 0
     rollout_batch_size: int = 64
     n_samples_per_prompt: int = 8
     max_seq_len: int = 16384
@@ -133,14 +139,25 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             assert self.level != "strict", "strict (true on-policy) needs --backend fsdp in this miles"
         if self.rollout_precision == "fp8":
             assert self.backend == "megatron", "fp8 rollout needs --backend megatron (FSDP cannot quantize at sync)"
+        is_async = self.level in ("one-step", "fully-async")
+        if not self.num_rollout:
+            self.num_rollout = 500 if is_async else 300
         if not self.exp_name:
             tag = f"fully-async-n{self.staleness}" if self.level == "fully-async" else self.level
+            if is_async:
+                # the trainer/rollout split is part of the configuration: pilots at different splits must
+                # not share a directory (--load would resume one from the other's checkpoint)
+                tag = f"{tag}-a{self.actor_gpus}"
             if self.backend == "megatron":
                 # e.g. mg-sync-fp8_rollout-logprobs_s1234; FSDP names stay as they were
                 tag = f"mg-{tag}-{self.rollout_precision}"
             self.exp_name = f"{tag}_{self.correction}_s{self.seed}"
-        if self.level in ("one-step", "fully-async"):
+        if is_async:
             assert 0 < self.actor_gpus < self.num_gpus_per_node, "actor_gpus must leave GPUs for rollout"
+            if self.backend == "megatron":
+                assert self.actor_gpus % self.megatron_tp == 0, (
+                    f"--actor-gpus {self.actor_gpus} must be a multiple of the Megatron TP size {self.megatron_tp}"
+                )
         if self.level == "fully-async":
             assert self.staleness >= 1, "use --level sync for staleness 0"
 

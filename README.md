@@ -59,7 +59,7 @@ scripts/
   prepare_megatron.py   SFT ckpt -> BF16 torch_dist (trainer) + block-wise FP8 HF copy (SGLang), Megatron branch only
   eval_checkpoints.sh   FSDP ckpt -> HF -> MRPD's eval harness, for every saved step
   collect_wallclock.py  joins eval results with wall-clock; table, CSV, plot
-tests/                  29 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
+tests/                  32 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
 ```
 
 ## Setup
@@ -127,7 +127,7 @@ These are the launcher's default paths. Override them with `--hf-checkpoint`, `-
 ```bash
 cd /work/on-policyness
 # the SFT checkpoint's tokenizer and chat template are identical to Qwen3-4B-Instruct-2507's
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 29 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 32 passed
 python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
 # miles' full argument parsing + validation, in-process (no Ray, no GPUs): catches what would otherwise
 # fail only after `ray job submit`. Run it for every level you are about to launch.
@@ -142,10 +142,14 @@ cd /work/on-policyness
 mkdir -p /work/logs
 python scripts/run_retool.py --level strict 2>&1 | tee /work/logs/strict_s1234.log
 python scripts/run_retool.py --level sync   2>&1 | tee /work/logs/sync_s1234.log
-python scripts/run_retool.py --level one-step    --actor-gpus 4 2>&1 | tee /work/logs/one-step_s1234.log
-python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2 2>&1 | tee /work/logs/fa2_s1234.log  # and 4, 8
+python scripts/run_retool.py --level one-step    --actor-gpus 4 2>&1 | tee /work/logs/one-step-a4_s1234.log
+python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2 2>&1 | tee /work/logs/fa2-a4_s1234.log  # and 4, 8
 # repeat each with --seed 1 / 2 / 3
 ```
+
+`strict` and `sync` default to 300 steps; the async levels default to 500 and are stopped at the
+wall-clock budget T (see the protocol below). Pick `--actor-gpus` for each async level with the
+pilot described there before its main run.
 
 The launcher streams the Ray job's output. If a run fails, the launcher's last lines are only a
 `CalledProcessError` from `ray job submit`. The actual error is earlier in the stream:
@@ -167,7 +171,9 @@ The split is part of what an async system costs, not an extra resource, but it i
 sync levels do not have. Tuning it for async and not for sync would favour async. See the protocol
 below for how it is chosen.
 
-Each run writes to `/work/runs/onpolicyness/<level>_<correction>_s<seed>/`:
+Each run writes to `/work/runs/onpolicyness/<name>/`. The name is `<level>_<correction>_s<seed>`;
+async levels add the split, e.g. `one-step-a4_…` or `fully-async-n2-a4_…`, so pilots at different
+splits never share a directory and never resume from each other. The directory holds:
 - `run_meta.json`: launch time and the full command;
 - `iter_XXXXXXX/{model,meta.json}`: FSDP checkpoints, `meta.json` holds the save timestamp;
 - W&B logs, if enabled.
@@ -175,7 +181,10 @@ Each run writes to `/work/runs/onpolicyness/<level>_<correction>_s<seed>/`:
 **Recipe** (MRPD's math expert):
 - GRPO, 64 prompts × 8 samples, lr 1e-6 constant, eps-clip 0.2 / 0.28, no KL or entropy terms,
   temperature 1.
-- 16 turns / 16 tool calls, 16384 tokens per trajectory, 500 rollouts.
+- 16 turns / 16 tool calls, 16384 tokens per trajectory (prompt + every turn + every tool output).
+- 300 steps for `strict` / `sync` (64 prompts per step, so 3 epochs of the 6400 training problems);
+  async levels run to the wall-clock budget T. MRPD's script defaults to 500, but its paper reports
+  300 steps.
 - **One optimizer step per rollout.** Under sync, the PPO ratio therefore starts at 1. Any distance
   between the behaviour and target policies then comes only from train/inference mismatch (sync) or
   staleness (async), never from multi-epoch PPO drift.
@@ -229,10 +238,19 @@ for p in bf16 fp8; do
   python scripts/run_retool.py --backend megatron --level one-step --rollout-precision $p --check-args
 done
 python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_s1234.log
-# then: --rollout-precision fp8, and --level one-step --actor-gpus <split> for both precisions
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8  2>&1 | tee /work/logs/mg-sync-fp8_s1234.log
+# one-step: pilot the split first (--actor-gpus 2 / 4; must be even, since Megatron runs TP=2), then e.g.
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 --actor-gpus 4 2>&1 | tee /work/logs/mg-one-step-a4-bf16_s1234.log
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  --actor-gpus 4 2>&1 | tee /work/logs/mg-one-step-a4-fp8_s1234.log
 ```
 
-Run directories are named `mg-<level>-<precision>_<correction>_s<seed>`.
+Run directories are named `mg-<level>[-a<actor_gpus>]-<precision>_<correction>_s<seed>`, e.g.
+`mg-sync-fp8_rollout-logprobs_s1234` or `mg-one-step-a4-fp8_rollout-logprobs_s1234`. Step counts and
+the wall-clock budget follow the same rules as the FSDP branch. The Megatron branch's budget T is
+`mg-sync-bf16`'s time for 300 steps, not FSDP `sync`'s.
+
+Use the same split in the BF16 and FP8 one-step runs. Pilot it at BF16; FP8 changes rollout speed, not
+the trainer.
 
 **Checkpoints and eval.** Each save writes a BF16 HF export to `<run>/hf/rollout_<id>`. The export
 copies `config.json` from `--hf-checkpoint`, which for FP8 runs is the FP8 copy. `eval_checkpoints.sh`
@@ -303,22 +321,31 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 - `strict` pays for deterministic kernels and the prefill re-scoring.
 - The async levels split the node between trainer and rollout. Choose the split with the same small
   budget for every async level, so the knob does not quietly favour one of them:
-  - run a ~10-step pilot at `--actor-gpus 2`, `4` and `6`;
+  - run a ~10-step pilot at `--actor-gpus 2` and `4`, e.g.
+    `python scripts/run_retool.py --level one-step --actor-gpus 2 --num-rollout 10 --wandb off`;
+  - add `6` only if the trainer is the bottleneck at `4`, i.e. rollout waits for training;
+  - skip `1`: a single trainer GPU cannot hold 4B with full Adam state at 16k tokens, and Megatron's
+    TP=2 needs an even split anyway;
   - keep the split with the lowest seconds per step;
   - report all pilot numbers;
-  - count the pilots' GPU-hours as tuning cost when comparing against `sync`, which needs none.
+  - count the pilots' GPU-hours as tuning cost when comparing against `sync`, which needs none;
+  - delete the pilot directories afterwards. Their names carry the split, so a main run never resumes
+    from a pilot with a different split. A main run at the chosen split would resume from that split's
+    pilot, though, so the deletion is required.
 
   MRPD's async runs were rollout-bound and used 2 train / 6 rollout on A100s.
 
-**Wall-clock definition.** Wall-clock at step N is the save timestamp in `iter_N/meta.json` minus the
-launch time. It includes startup, every rollout and training step, and the saves; it excludes eval.
+**Wall-clock definition.** Wall-clock at step N is the save time minus the launch time. The save time
+is the timestamp in `iter_N/meta.json` on FSDP, and the time the `.complete` marker of
+`hf/rollout_<N-1>` was written on Megatron. It includes startup, every rollout and training step, and the saves; it excludes eval.
 For restarted runs, the downtime between launches is removed.
 
 **Reporting:**
 - Mean accuracy vs. hours (main plot) and vs. steps (secondary plot).
-- Headline numbers: best accuracy within a fixed budget T (e.g. the time `sync` needs for 500 steps),
-  and time to reach `sync`'s step-300 accuracy.
-- The async levels take more steps in the same time. Raise `--num-rollout` for them and cut at T.
+- Headline numbers: best accuracy within a fixed budget T (the time `sync` needs for 300 steps), and
+  time to reach `sync`'s step-300 accuracy.
+- The async levels take more steps in the same time; they default to 500 steps and are stopped at T.
+  `strict` may reach T before step 300; letting it finish 300 steps also gives the equal-steps view.
 - ≥ 2–3 seeds per level.
 
 ## Pre-flight checklist
