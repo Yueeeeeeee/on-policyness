@@ -150,6 +150,10 @@ python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/
 `strict` and `sync` default to 300 steps; the async levels default to 500 and are stopped at the
 wall-clock budget T (see the protocol below). The async levels default to `--actor-gpus 2`, the
 split that won the pilot (2 vs 4) described there.
+With only 2 trainer GPUs, the FSDP async trainer packs at most 16384 tokens per micro-batch
+(`--max-tokens-per-gpu`, vs 32768 when colocated): 32k tokens of fp32 logits over Qwen3's 152k vocab
+run out of memory next to half the Adam state. One 16k trajectory still fits. This only changes how
+samples are packed into micro-batches, not the loss or the gradient.
 
 The launcher streams the Ray job's output. If a run fails, the launcher's last lines are only a
 `CalledProcessError` from `ray job submit`. The actual error is earlier in the stream:

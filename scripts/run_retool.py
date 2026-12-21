@@ -110,7 +110,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     seed: int = 1234
 
     # --- systems ---
-    max_tokens_per_gpu: int = 32768
+    # FSDP micro-batch token cap (dynamic batching). 0 -> 32768 when colocated (optimizer state sharded 8
+    # ways) and 16384 on the async trainer pool, where 2 GPUs hold half the 4B Adam state each and 32k
+    # tokens of fp32 logits (152k vocab) run out of memory. 16384 still fits one whole trajectory. Only
+    # how samples are packed into micro-batches changes, not the loss or the gradient.
+    max_tokens_per_gpu: int = 0
     attn_implementation: str = "flash_attention_3"
     sglang_mem_fraction: float = 0.0  # 0 -> 0.7 colocated, 0.85 on a dedicated rollout pool
     sglang_server_concurrency: int = 0  # 0 -> miles default
@@ -142,6 +146,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         is_async = self.level in ("one-step", "fully-async")
         if not self.num_rollout:
             self.num_rollout = 500 if is_async else 300
+        if not self.max_tokens_per_gpu:
+            self.max_tokens_per_gpu = 16384 if is_async else 32768
         if not self.exp_name:
             tag = f"fully-async-n{self.staleness}" if self.level == "fully-async" else self.level
             if is_async:
