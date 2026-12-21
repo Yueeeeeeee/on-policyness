@@ -225,6 +225,23 @@ def test_context_budget_truncates():
     assert s.response_length == len(s.loss_mask) == len(s.rollout_log_probs)
 
 
+def test_tokenizer_panic_on_observation_truncates_instead_of_crashing(monkeypatch):
+    class PanicException(BaseException):  # what pyo3 raises; not an Exception subclass
+        pass
+
+    real_encode = TOK.encode
+
+    def encode(text, *a, **kw):
+        if "<tool_response>" in text and "<|im_start|>system" not in text:  # observations only
+            raise PanicException("Onig: Regex search error: retry-limit-in-match over")
+        return real_encode(text, *a, **kw)
+
+    monkeypatch.setattr(TOK, "encode", encode)
+    s = _run([(CALL, "stop")])
+    assert s.status == Status.TRUNCATED and s.metadata["end_reason"] == "obs_encode_error"
+    assert s.response_length == len(s.loss_mask) == len(s.rollout_log_probs)
+
+
 def test_abort_marks_sample_aborted():
     s = _run([("partial", "abort")])
     assert s.status == Status.ABORTED and s.metadata["end_reason"] == "abort"

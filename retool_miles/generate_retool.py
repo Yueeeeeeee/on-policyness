@@ -128,7 +128,22 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 tool_output = INVALID_ACTION_MESSAGE
 
             closed = bool(turn_ids) and turn_ids[-1] == im_end_id
-            obs_ids = tokenizer.encode(render_observation(tool_output, closed), add_special_tokens=False)
+            try:
+                obs_ids = tokenizer.encode(render_observation(tool_output, closed), add_special_tokens=False)
+            except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+                raise
+            except BaseException as e:
+                # A pathological tool output (e.g. a huge run of whitespace) can exhaust the Rust
+                # tokenizer's regex backtracking limit. That raises pyo3's PanicException, a
+                # BaseException, which would otherwise propagate through the rollout's gather and
+                # kill the whole job. End the sample like an observation that does not fit.
+                logger.warning(
+                    "ReTool: tokenizer failed on a %d-char tool output (%s: %s); truncating the sample",
+                    len(tool_output), type(e).__name__, str(e)[:200],
+                )
+                sample.status = Sample.Status.TRUNCATED
+                state["end"] = "obs_encode_error"
+                return
             if len(sample.tokens) + len(obs_ids) > budget:
                 # An observation the model could never answer is not worth its (masked) tokens.
                 sample.status = Sample.Status.TRUNCATED
