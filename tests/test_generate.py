@@ -242,6 +242,27 @@ def test_tokenizer_panic_on_observation_truncates_instead_of_crashing(monkeypatc
     assert s.response_length == len(s.loss_mask) == len(s.rollout_log_probs)
 
 
+def test_huge_observation_is_rejected_without_tokenizing(monkeypatch):
+    import retool_miles.generate_retool as g
+
+    async def run(self, code):
+        return "1" * 3_000_000  # > 128 chars/token x remaining budget
+
+    monkeypatch.setattr(g.PythonSession, "run", run)
+    real_encode = TOK.encode
+    seen = []
+    monkeypatch.setattr(TOK, "encode", lambda text, *a, **kw: seen.append(len(text)) or real_encode(text, *a, **kw))
+    s = _run([(CALL, "stop")])
+    assert s.status == Status.TRUNCATED and s.metadata["end_reason"] == "context"
+    assert max(seen) < 100_000  # only the prompt was tokenized
+
+
 def test_abort_marks_sample_aborted():
     s = _run([("partial", "abort")])
     assert s.status == Status.ABORTED and s.metadata["end_reason"] == "abort"
+
+
+def test_max_chars_per_token_bound_holds_for_the_tokenizer():
+    from retool_miles.generate_retool import _MAX_CHARS_PER_TOKEN
+
+    assert max(len(TOK.decode([i])) for i in range(len(TOK))) <= _MAX_CHARS_PER_TOKEN

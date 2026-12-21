@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 # MRPD leaves this many tokens of headroom under the context budget.
 _CONTEXT_SAFETY = 16
+# Longest decoded token in the Qwen3 vocab is 128 characters, so a text of n characters has at least
+# n / 128 tokens. Lets an observation that cannot fit be rejected without tokenizing it.
+_MAX_CHARS_PER_TOKEN = 128
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
@@ -128,8 +131,15 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 tool_output = INVALID_ACTION_MESSAGE
 
             closed = bool(turn_ids) and turn_ids[-1] == im_end_id
+            obs_text = render_observation(tool_output, closed)
+            if len(obs_text) > _MAX_CHARS_PER_TOKEN * (budget - len(sample.tokens)):
+                # Cannot fit even at the longest token in the vocab: the same outcome as the budget check
+                # below, without tokenizing a possibly multi-MB print on the event loop.
+                sample.status = Sample.Status.TRUNCATED
+                state["end"] = "context"
+                return
             try:
-                obs_ids = tokenizer.encode(render_observation(tool_output, closed), add_special_tokens=False)
+                obs_ids = tokenizer.encode(obs_text, add_special_tokens=False)
             except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
                 raise
             except BaseException as e:

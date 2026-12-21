@@ -59,7 +59,7 @@ scripts/
   prepare_megatron.py   SFT ckpt -> BF16 torch_dist (trainer) + block-wise FP8 HF copy (SGLang), Megatron branch only
   eval_checkpoints.sh   every saved step -> HF (FSDP: converted; Megatron: its BF16 export) -> MRPD's eval harness
   collect_wallclock.py  joins eval results with wall-clock; table, CSV, plot
-tests/                  33 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
+tests/                  35 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
 ```
 
 ## Setup
@@ -127,7 +127,7 @@ These are the launcher's default paths. Override them with `--hf-checkpoint`, `-
 ```bash
 cd /work/on-policyness
 # the SFT checkpoint's tokenizer and chat template are identical to Qwen3-4B-Instruct-2507's
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 33 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 35 passed
 python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
 # miles' full argument parsing + validation, in-process (no Ray, no GPUs): catches what would otherwise
 # fail only after `ray job submit`. Run it for every level you are about to launch.
