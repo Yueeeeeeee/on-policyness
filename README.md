@@ -142,14 +142,14 @@ cd /work/on-policyness
 mkdir -p /work/logs
 python scripts/run_retool.py --level strict 2>&1 | tee /work/logs/strict_s1234.log
 python scripts/run_retool.py --level sync   2>&1 | tee /work/logs/sync_s1234.log
-python scripts/run_retool.py --level one-step    --actor-gpus 4 2>&1 | tee /work/logs/one-step-a4_s1234.log
-python scripts/run_retool.py --level fully-async --actor-gpus 4 --staleness 2 2>&1 | tee /work/logs/fa2-a4_s1234.log  # and 4, 8
+python scripts/run_retool.py --level one-step    2>&1 | tee /work/logs/one-step-a2_s1234.log
+python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/logs/fa2-a2_s1234.log  # and 4, 8
 # repeat each with --seed 1 / 2 / 3
 ```
 
 `strict` and `sync` default to 300 steps; the async levels default to 500 and are stopped at the
-wall-clock budget T (see the protocol below). Pick `--actor-gpus` for each async level with the
-pilot described there before its main run.
+wall-clock budget T (see the protocol below). The async levels default to `--actor-gpus 2`, the
+split that won the pilot (2 vs 4) described there.
 
 The launcher streams the Ray job's output. If a run fails, the launcher's last lines are only a
 `CalledProcessError` from `ray job submit`. The actual error is earlier in the stream:
@@ -172,7 +172,7 @@ sync levels do not have. Tuning it for async and not for sync would favour async
 below for how it is chosen.
 
 Each run writes to `/work/runs/onpolicyness/<name>/`. The name is `<level>_<correction>_s<seed>`;
-async levels add the split, e.g. `one-step-a4_…` or `fully-async-n2-a4_…`, so pilots at different
+async levels add the split, e.g. `one-step-a2_…` or `fully-async-n2-a2_…`, so pilots at different
 splits never share a directory and never resume from each other. The directory holds:
 - `run_meta.json`: launch time and the full command;
 - `iter_XXXXXXX/{model,meta.json}`: FSDP checkpoints, `meta.json` holds the save timestamp;
@@ -239,13 +239,13 @@ for p in bf16 fp8; do
 done
 python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_s1234.log
 python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8  2>&1 | tee /work/logs/mg-sync-fp8_s1234.log
-# one-step: pilot the split first (--actor-gpus 2 / 4; must be even, since Megatron runs TP=2), then e.g.
-python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 --actor-gpus 4 2>&1 | tee /work/logs/mg-one-step-a4-bf16_s1234.log
-python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  --actor-gpus 4 2>&1 | tee /work/logs/mg-one-step-a4-fp8_s1234.log
+# one-step: --actor-gpus 2 by default (the pilot's winner; must be even, since Megatron runs TP=2)
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 2>&1 | tee /work/logs/mg-one-step-a2-bf16_s1234.log
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  2>&1 | tee /work/logs/mg-one-step-a2-fp8_s1234.log
 ```
 
 Run directories are named `mg-<level>[-a<actor_gpus>]-<precision>_<correction>_s<seed>`, e.g.
-`mg-sync-fp8_rollout-logprobs_s1234` or `mg-one-step-a4-fp8_rollout-logprobs_s1234`. Step counts and
+`mg-sync-fp8_rollout-logprobs_s1234` or `mg-one-step-a2-fp8_rollout-logprobs_s1234`. Step counts and
 the wall-clock budget follow the same rules as the FSDP branch. The Megatron branch's budget T is
 `mg-sync-bf16`'s time for 300 steps, not FSDP `sync`'s.
 
@@ -322,7 +322,9 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 - The async levels split the node between trainer and rollout. Choose the split with the same small
   budget for every async level, so the knob does not quietly favour one of them:
   - run a ~10-step pilot at `--actor-gpus 2` and `4`, e.g.
-    `python scripts/run_retool.py --level one-step --actor-gpus 2 --num-rollout 10 --wandb off`;
+    `python scripts/run_retool.py --level one-step --actor-gpus 4 --num-rollout 10 --wandb off`;
+    this pilot has been run: 2 had the lower seconds per step, and it is now the default on both
+    backends;
   - add `6` only if the trainer is the bottleneck at `4`, i.e. rollout waits for training;
   - skip `1`: a single trainer GPU cannot hold 4B with full Adam state at 16k tokens, and Megatron's
     TP=2 needs an even split anyway;

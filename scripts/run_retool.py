@@ -28,10 +28,10 @@ torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
 
     python scripts/run_retool.py --backend megatron --level sync
     python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
-    python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8 --actor-gpus 4
+    python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8   # --actor-gpus 2 by default
 
 Run directories: <level>[-a<actor_gpus> for async]_<correction>_s<seed>, prefixed mg- and suffixed with
-the rollout precision on Megatron, e.g. one-step-a4_rollout-logprobs_s1234, mg-one-step-a4-fp8_...
+the rollout precision on Megatron, e.g. one-step-a2_rollout-logprobs_s1234, mg-one-step-a2-fp8_...
 """
 
 from __future__ import annotations
@@ -71,9 +71,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # Turn off once, as a diagnostic, to check the decode path itself is bitwise equal on multi-turn.
     strict_prefill_recompute: bool = True
 
-    # async levels only: trainer GPUs; the rest serve rollout. Tune per level with a short pilot
-    # (watch the trainer's wait time vs the buffer) and report the split you used.
-    actor_gpus: int = 4
+    # async levels only: trainer GPUs; the rest serve rollout. 2 won the pilot (2 vs 4) and is the
+    # default on both backends; override only if a re-pilot says otherwise. Report the split used.
+    actor_gpus: int = 2
 
     # fsdp: the four on-policyness levels. megatron: the precision branch (bf16 / fp8 rollout).
     backend: Literal["fsdp", "megatron"] = "fsdp"
