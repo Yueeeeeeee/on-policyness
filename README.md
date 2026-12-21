@@ -57,7 +57,7 @@ retool_miles/
 scripts/
   run_retool.py         one launcher for all four levels and the Megatron FP8 branch (--dry-run, --check-args)
   prepare_megatron.py   SFT ckpt -> BF16 torch_dist (trainer) + block-wise FP8 HF copy (SGLang), Megatron branch only
-  eval_checkpoints.sh   FSDP ckpt -> HF -> MRPD's eval harness, for every saved step
+  eval_checkpoints.sh   every saved step -> HF (FSDP: converted; Megatron: its BF16 export) -> MRPD's eval harness
   collect_wallclock.py  joins eval results with wall-clock; table, CSV, plot
 tests/                  32 CPU tests: protocol, sandbox, metrics, multi-turn generate against a fake SGLang
 ```
@@ -71,7 +71,7 @@ tests/                  32 CPU tests: protocol, sandbox, metrics, multi-turn gen
 - A separate GPU node, or the same node after training, for evaluation.
 - A host directory mounted as `/work` in every container. Budget for:
   - the SFT checkpoint (~8 GB);
-  - per run, 25 FSDP checkpoints (one every 20 steps), weights only;
+  - per run, one weights-only checkpoint every 20 steps (15 for 300 steps, up to 25 for async runs);
   - temporary HF copies during eval.
 
   Plan for several hundred GB per run.
@@ -249,8 +249,8 @@ Run directories are named `mg-<level>[-a<actor_gpus>]-<precision>_<correction>_s
 the wall-clock budget follow the same rules as the FSDP branch. The Megatron branch's budget T is
 `mg-sync-bf16`'s time for 300 steps, not FSDP `sync`'s.
 
-Use the same split in the BF16 and FP8 one-step runs. Pilot it at BF16; FP8 changes rollout speed, not
-the trainer.
+Use the same split in the BF16 and FP8 one-step runs (the default, 2). If you re-pilot the split on
+Megatron, do it at BF16; FP8 changes rollout speed, not the trainer.
 
 **Checkpoints and eval.** Each save writes a BF16 HF export to `<run>/hf/rollout_<id>`. The export
 copies `config.json` from `--hf-checkpoint`, which for FP8 runs is the FP8 copy. `eval_checkpoints.sh`
@@ -269,7 +269,8 @@ trained. Results are labelled by optimizer steps (`eval/iter_<id+1>`), like the 
 
 Evaluation runs in a **separate container** on GPUs no training run uses, so it never enters a run's
 wall-clock. It uses MRPD's own harness (same prompt, sandbox, and `oat` grader as the paper). Every
-saved checkpoint is converted to HF with miles' `tools/convert_fsdp_to_hf.py` first.
+saved FSDP checkpoint is converted to HF with miles' `tools/convert_fsdp_to_hf.py` first; Megatron
+runs already save BF16 HF exports (see the Megatron branch).
 
 ```bash
 # in a fresh container from the same image, with /work mounted
@@ -314,26 +315,25 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 **Held fixed:**
 - the same 8×H100 node;
 - the same recipe and correction;
-- the FSDP trainer with FA3, SGLang with fa3;
+- the FSDP trainer with FA3, SGLang with fa3 (the Megatron branch is compared only within itself);
 - TP=1, one GPU per engine.
 
 **What varies is exactly what is being compared:**
 - `strict` pays for deterministic kernels and the prefill re-scoring.
 - The async levels split the node between trainer and rollout. Choose the split with the same small
   budget for every async level, so the knob does not quietly favour one of them:
-  - run a ~10-step pilot at `--actor-gpus 2` and `4`, e.g.
+  - a ~10-step pilot at `--actor-gpus 2` and `4`, e.g.
     `python scripts/run_retool.py --level one-step --actor-gpus 4 --num-rollout 10 --wandb off`;
-    this pilot has been run: 2 had the lower seconds per step, and it is now the default on both
-    backends;
-  - add `6` only if the trainer is the bottleneck at `4`, i.e. rollout waits for training;
-  - skip `1`: a single trainer GPU cannot hold 4B with full Adam state at 16k tokens, and Megatron's
-    TP=2 needs an even split anyway;
-  - keep the split with the lowest seconds per step;
-  - report all pilot numbers;
-  - count the pilots' GPU-hours as tuning cost when comparing against `sync`, which needs none;
-  - delete the pilot directories afterwards. Their names carry the split, so a main run never resumes
-    from a pilot with a different split. A main run at the chosen split would resume from that split's
-    pilot, though, so the deletion is required.
+  - **done:** 2 had the lower seconds per step, so `--actor-gpus 2` is now the default for every async
+    level on both backends;
+  - `6` would only be worth testing if the trainer were the bottleneck at `4` (rollout waiting for
+    training); with 2 winning, rollout is the bottleneck, so it is not needed;
+  - `1` is skipped: a single trainer GPU cannot hold 4B with full Adam state at 16k tokens, and
+    Megatron's TP=2 needs an even split anyway;
+  - report all pilot numbers, and count the pilots' GPU-hours as tuning cost when comparing against
+    `sync`, which needs none;
+  - delete the pilot directories before the main runs. A main run at the default split has the same
+    directory name as the `-a2` pilot and would resume from its checkpoint.
 
   MRPD's async runs were rollout-bound and used 2 train / 6 rollout on A100s.
 
@@ -352,7 +352,8 @@ For restarted runs, the downtime between launches is removed.
 
 ## Pre-flight checklist
 
-None of this has been run on GPUs yet. Do these before the main runs:
+`strict`, `sync` and the async split pilot have run on GPUs. FSDP fully-async and the whole Megatron
+branch have not; check these on their first steps:
 
 1. **Start point.** Evaluate the SFT checkpoint itself in the eval container:
    `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
@@ -387,4 +388,5 @@ None of this has been run on GPUs yet. Do these before the main runs:
   with `rollout_log_probs` and `weight_versions`, this gives mismatch, IS ratio and clip fraction per
   turn and per token position, plus how many weight versions a single trajectory mixed.
 - Sweep the horizon: `--max-seq-len 8192/16384/32768` and `--max-tool-calls 4/8/16`. This shows
-  whether the effect of on-policyness grows with horizon.
+  whether the effect of on-policyness grows with horizon. These are not in the run name, so give each
+  sweep point its own `--exp-name` (otherwise it resumes from the default run's directory).
