@@ -195,14 +195,39 @@ splits never share a directory and never resume from each other. The directory h
 
 **Off-policy correction** (`--correction`, held fixed across levels). The study uses
 `rollout-logprobs`, the default, which is what MRPD's async experts used. The PPO ratio is taken
-against the engine's own log-probs, so the 0.2 / 0.28 clip bounds train/inference mismatch and
-staleness together. No TIS or MIS is applied.
+against the engine's own log-probs, so train/inference mismatch and staleness both enter the
+0.2 / 0.28 clip. No TIS or MIS is applied.
+
+The clip is the single-sided PPO form, so it does not bound the ratio symmetrically. With
+ρ = π_trainer/π_rollout and one optimizer step per rollout (gradient weight ρ):
+- a token with A<0 and ρ<0.8 gets zero gradient, so a bad tail token is never pushed down;
+- a token with A<0 and ρ>1.28 is pushed down with no upper bound;
+- a token with A>0 is clipped only above 1.28.
+
+Sampled tokens tend to have ρ<1 (E_μ[log ρ] = −KL(μ‖π)), which is where this asymmetry lands.
 
 Under `strict` the two sides' log-probs are bitwise equal, so all three choices coincide there.
 Alternatives, kept for ablations:
-- `tis`: clip against the trainer's current policy, then weight by π_trainer/π_rollout truncated at
-  2.0 (decoupled-PPO form).
-- `none`: ratio against the trainer's recompute; staleness is left uncorrected.
+- `tis`: the PPO ratio is taken against the trainer's own forward-only recompute, so with one step
+  per rollout it is ≈ 1 and the clip is inactive. Each token's loss is then multiplied by a
+  detached weight clamp(π_trainer/π_rollout, 0, 2.0) (the decoupled form of
+  https://fengyao.notion.site/off-policy-rl, `--use-tis --tis-clip 2.0`). miles rejects it together
+  with `--use-rollout-logprobs`. On FSDP the recompute is an extra forward pass every step.
+- `none`: ratio against the trainer's recompute; mismatch and staleness are left uncorrected.
+
+**Ablation: does the sync entropy drift come from the clip asymmetry?** Under `rollout-logprobs`,
+`sync` (and, more slowly, the async levels) shows rollout entropy rising and rollout log-probs
+falling, while `strict` stays flat. To test whether the asymmetry above causes this, run sync with
+TIS. It keeps the importance weight but drops the sign-dependent masking:
+
+```bash
+python scripts/run_retool.py --level sync --correction tis    # -> sync_tis_s1234
+python scripts/run_retool.py --level sync --correction none   # optional: no IS weight either
+```
+
+Compare `rollout/entropy` against `sync_rollout-logprobs_s1234` over steps 100–200. Check that
+`pg_clipfrac` stays ≈ 0 and `tis_clipfrac` (ρ > 2) stays small. These runs are diagnostics, not
+part of the four-level comparison, so report them separately.
 
 ## Megatron branch: FP8 rollout × sync / async
 
