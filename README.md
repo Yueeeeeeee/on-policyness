@@ -147,6 +147,13 @@ python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/
 # repeat each with --seed 1 / 2 / 3
 ```
 
+Every level uses `--correction tis` by default (see the protocol below), so run names end in
+`_tis_s<seed>`. For seed 1234:
+- The strict run is `strict_rollout-logprobs_s1234`. Under strict ρ ≡ 1 (abs_diff = 0 at every step),
+  so it is identical to `tis` and is not rerun. New strict seeds get `_tis_` names.
+- `sync_tis_s1234` is the sync run.
+- The `rollout-logprobs` sync, one-step and fully-async runs belong to the correction ablation.
+
 `strict` and `sync` default to 300 steps; the async levels default to 500 and are stopped at the
 wall-clock budget T (see the protocol below). The async levels default to `--actor-gpus 2`, the
 split that won the pilot (2 vs 4) described there.
@@ -193,41 +200,62 @@ splits never share a directory and never resume from each other. The directory h
   between the behaviour and target policies then comes only from train/inference mismatch (sync) or
   staleness (async), never from multi-epoch PPO drift.
 
-**Off-policy correction** (`--correction`, held fixed across levels). The study uses
-`rollout-logprobs`, the default, which is what MRPD's async experts used. The PPO ratio is taken
-against the engine's own log-probs, so train/inference mismatch and staleness both enter the
-0.2 / 0.28 clip. No TIS or MIS is applied.
+**Off-policy correction** (`--correction`, held fixed across levels). The study uses `tis`, the
+default: PPO clip 0.2 / 0.28 plus truncated importance sampling at 2.0. It is the decoupled form of
+https://fengyao.notion.site/off-policy-rl, the same as slime's `--use-tis` and verl's
+`decoupled_token_is(2.0)`. With θ_old the trainer's weights when the batch is scored, per token:
+- r = π_θ / π_trainer(θ_old): the PPO ratio against the trainer's own recompute, clipped at
+  0.2 / 0.28;
+- w = clamp(π_trainer(θ_old) / π_rollout, 0, 2.0): detached, multiplied onto the clipped loss.
 
-The clip is the single-sided PPO form, so it does not bound the ratio symmetrically. With
-ρ = π_trainer/π_rollout and one optimizer step per rollout (gradient weight ρ):
+The clip bounds only how far the update moves within a batch. With one optimizer step per rollout,
+r ≡ 1 and the clip is inactive. Mismatch, and staleness on the async levels, enter only through w,
+the same way for both signs of A. On FSDP the recompute is the forward-only pass miles runs anyway,
+so `tis` adds no cost. On Megatron miles may reuse the training forward, which is equivalent.
+Under `strict` the two sides' log-probs are bitwise equal, so w ≡ 1 and every choice coincides.
+
+**Why not `rollout-logprobs`** (MRPD's choice, and this study's original one). It takes the PPO ratio
+against the engine's log-probs, so mismatch and staleness enter the single-sided clip. With
+ρ = π_trainer/π_rollout and one step per rollout, the gradient weight is ρ, except:
 - a token with A<0 and ρ<0.8 gets zero gradient, so a bad tail token is never pushed down;
-- a token with A<0 and ρ>1.28 is pushed down with no upper bound;
-- a token with A>0 is clipped only above 1.28.
+- a token with A>0 and ρ>1.28 gets zero gradient;
+- a token with A<0 and ρ>1.28 is pushed down with no upper bound.
 
-Sampled tokens tend to have ρ<1 (E_μ[log ρ] = −KL(μ‖π)), which is where this asymmetry lands.
+Sampled tokens tend to have ρ<1 (E_μ[log ρ] = −KL(μ‖π)), which is where this asymmetry lands. In
+practice, at the same mismatch (abs_diff ≈ 0.0095), rollout entropy behaves as follows. All runs are
+seed 1234, 25-step means, W&B `onpolicyness-retool`:
 
-Under `strict` the two sides' log-probs are bitwise equal, so all three choices coincide there.
-Alternatives, kept for ablations:
-- `tis`: the PPO ratio is taken against the trainer's own forward-only recompute, so with one step
-  per rollout it is ≈ 1 and the clip is inactive. Each token's loss is then multiplied by a
-  detached weight clamp(π_trainer/π_rollout, 0, 2.0) (the decoupled form of
-  https://fengyao.notion.site/off-policy-rl, `--use-tis --tis-clip 2.0`). miles rejects it together
-  with `--use-rollout-logprobs`. On FSDP the recompute is an extra forward pass every step.
-- `none`: ratio against the trainer's recompute; mismatch and staleness are left uncorrected.
+| sync run | correction | entropy, step 0 → 150 → 275 | reward at 275 |
+|---|---|---|---|
+| `strict_rollout-logprobs_s1234` | (r ≡ 1, w ≡ 1) | 0.118 → 0.116 → 0.122 | 0.32 |
+| `sync_rollout-logprobs_s1234` | `rollout-logprobs` | 0.119 → 0.255 → 0.493 | 0.20 |
+| `sync_tis_s1234` | `tis` | 0.118 → 0.118 → 0.127 | 0.33 |
+| `sync_none_s1234` | `none` | 0.118 → 0.121 → 0.123 | 0.28 |
+| `sync_symmask_s1234` | IcePop window [0.8, 1.28], both signs | 0.121 → 0.104 → (0.097 at 200) | — |
 
-**Ablation: does the sync entropy drift come from the clip asymmetry?** Under `rollout-logprobs`,
-`sync` (and, more slowly, the async levels) shows rollout entropy rising and rollout log-probs
-falling, while `strict` stays flat. To test whether the asymmetry above causes this, run sync with
-TIS. It keeps the importance weight but drops the sign-dependent masking:
+The `rollout-logprobs` one-step and fully-async runs drift the same way, about 50 steps later. So the
+drift comes from masking by the sign of A, not from mismatch itself:
+- masking only the A<0 tail raises entropy;
+- masking both signs lowers it;
+- masking neither keeps it flat.
+
+These runs are reported as a correction ablation, separate from the four-level comparison.
+
+Ablation choices:
+- `rollout-logprobs`: as above.
+- `none`: ratio against the trainer's recompute, no weight; mismatch and staleness are left
+  uncorrected.
+- symmetric mask, with `--exp-name` so it does not share `sync_none`'s directory:
 
 ```bash
-python scripts/run_retool.py --level sync --correction tis    # -> sync_tis_s1234
-python scripts/run_retool.py --level sync --correction none   # optional: no IS weight either
+python scripts/run_retool.py --level sync --correction rollout-logprobs   # -> sync_rollout-logprobs_s1234
+python scripts/run_retool.py --level sync --correction none               # -> sync_none_s1234
+python scripts/run_retool.py --level sync --correction none --exp-name sync_symmask_s1234 \
+  --extra-args "--get-mismatch-metrics --custom-tis-function-path miles.backends.training_utils.loss.hub.corrections.icepop_function --tis-clip-low 0.8 --tis-clip 1.28"
 ```
 
-Compare `rollout/entropy` against `sync_rollout-logprobs_s1234` over steps 100–200. Check that
-`pg_clipfrac` stays ≈ 0 and `tis_clipfrac` (ρ > 2) stays small. These runs are diagnostics, not
-part of the four-level comparison, so report them separately.
+Under `tis`, check that `pg_clipfrac` and `ppo_kl` stay 0 and `tis_clipfrac` (ρ > 2) stays near 0.
+In the symmetric-mask run, `tis_clipfrac` is the masked fraction.
 
 ## Megatron branch: FP8 rollout × sync / async
 
@@ -254,7 +282,7 @@ blocks, the layout of Qwen's own Qwen3-4B-FP8). The trainer stays BF16 from a to
 weight sync re-quantizes the trainer's BF16 weights into the same FP8 blocks (miles'
 `quantizer_fp8.py`). This is mode 1 in miles' low-precision guide, with Qwen3-4B as its reference recipe.
 
-Everything else matches the FSDP branch: recipe, `--correction rollout-logprobs`, 8 GPUs, TP=1
+Everything else matches the FSDP branch: recipe, `--correction tis`, 8 GPUs, TP=1
 rollout engines, offline eval and the wall-clock definition. Megatron itself runs at TP=2, as in MRPD's
 Qwen3-4B preset.
 
@@ -274,7 +302,7 @@ python scripts/run_retool.py --backend megatron --level one-step --rollout-preci
 ```
 
 Run directories are named `mg-<level>[-a<actor_gpus>]-<precision>_<correction>_s<seed>`, e.g.
-`mg-sync-fp8_rollout-logprobs_s1234` or `mg-one-step-a2-fp8_rollout-logprobs_s1234`. Step counts and
+`mg-sync-fp8_tis_s1234` or `mg-one-step-a2-fp8_tis_s1234`. Step counts and
 the wall-clock budget follow the same rules as the FSDP branch. The Megatron branch's budget T is
 `mg-sync-bf16`'s time for 300 steps, not FSDP `sync`'s.
 
@@ -381,8 +409,9 @@ For restarted runs, the downtime between launches is removed.
 
 ## Pre-flight checklist
 
-`strict`, `sync` and the async split pilot have run on GPUs. FSDP fully-async and the whole Megatron
-branch have not; check these on their first steps:
+All four FSDP levels have run on GPUs: strict, sync and the async split pilot, plus fully-async under
+`rollout-logprobs`. So has `tis` on sync. Not yet run: `tis` on the async levels, and the whole
+Megatron branch. Check these on their first steps:
 
 1. **Start point.** Evaluate the SFT checkpoint itself in the eval container:
    `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
@@ -399,6 +428,8 @@ branch have not; check these on their first steps:
    If either is non-zero, `rollout/decode_prefill/turn*_token_diff_frac` shows which turn it starts
    at, and `--no-strict-prefill-recompute` measures decode against the trainer directly.
 3. **`sync`.** `train_rollout_logprob_abs_diff` should be small and non-zero.
+   Under `tis`, `train/pg_clipfrac` and `train/ppo_kl` should be 0 and `train/tis_clipfrac` should
+   be near 0. On the async levels `tis_clipfrac` may be a little higher, since staleness enters w.
 4. **`one-step`.** The weight-version lag should be exactly 1.
 5. **`fully-async`.** Check the staleness distribution under `rollout/fully_async/*` (≤ N). Also check
    that it runs at all: miles' fully-async e2e tests use Megatron, so **FSDP + fully-async has no

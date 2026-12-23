@@ -18,8 +18,9 @@ changes:
   fully-async  train_async.py  actor A / rollout 8-A     theta_{k-N..k-1}, may change   generation never stops; in-flight
                  --fully-async                            mid-trajectory                 requests keep going across updates
 
-The off-policy correction (--correction, default rollout-logprobs) is held fixed across levels. Under
-`strict` the trainer's and the engine's log-probs are bitwise equal, so all three choices coincide there.
+The off-policy correction (--correction, default tis: PPO clip 0.2/0.28 against the trainer's recompute
+plus a truncated IS weight at 2.0) is held fixed across levels. Under `strict` the trainer's and the
+engine's log-probs are bitwise equal, so all three choices coincide there.
 
 Megatron branch (--backend megatron): BF16 vs FP8 rollout x sync vs async. FP8 rollout is only
 available on Megatron (FSDP rejects FP8 checkpoints and does not quantize at weight sync). SGLang loads
@@ -31,7 +32,7 @@ torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
     python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8   # --actor-gpus 2 by default
 
 Run directories: <level>[-a<actor_gpus> for async]_<correction>_s<seed>, prefixed mg- and suffixed with
-the rollout precision on Megatron, e.g. one-step-a2_rollout-logprobs_s1234, mg-one-step-a2-fp8_...
+the rollout precision on Megatron, e.g. one-step-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234
 """
 
 from __future__ import annotations
@@ -59,12 +60,14 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     level: Level = "sync"
     # fully-async only: --max-weight-staleness, also enforced at submission (AReaL bound).
     staleness: int = 2
-    # rollout-logprobs (the study's choice, as in MRPD's async experts): the PPO ratio's denominator is
-    #      the engine's own log-prob, so the 0.2/0.28 clip bounds mismatch and staleness together.
-    # tis: decoupled-PPO style (clip against the trainer's current policy, truncated IS weight
-    #      pi_trainer / pi_rollout, clip 2.0). none: ratio against the trainer's recompute; staleness is
-    #      left uncorrected.
-    correction: Literal["rollout-logprobs", "tis", "none"] = "rollout-logprobs"
+    # tis (the study's choice): decoupled PPO. The 0.2/0.28 clip is taken against the trainer's own
+    #      recompute (r == 1 with one step per rollout); mismatch and staleness enter only through the
+    #      detached weight clamp(pi_trainer / pi_rollout, 0, 2.0), the same for both signs of A.
+    # rollout-logprobs (MRPD's choice, ablation only): the PPO ratio's denominator is the engine's
+    #      log-prob, so the single-sided clip masks tokens by the sign of A. On sync this drives the
+    #      rollout entropy up (README, "Why not rollout-logprobs").
+    # none (ablation): ratio against the trainer's recompute, no weight.
+    correction: Literal["rollout-logprobs", "tis", "none"] = "tis"
 
     num_gpus_per_node: int = 8
     # strict only: re-score the finished trajectory by SGLang prefill (miles' default true-on-policy plan).
@@ -155,7 +158,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 # not share a directory (--load would resume one from the other's checkpoint)
                 tag = f"{tag}-a{self.actor_gpus}"
             if self.backend == "megatron":
-                # e.g. mg-sync-fp8_rollout-logprobs_s1234; FSDP names stay as they were
+                # e.g. mg-sync-fp8_tis_s1234; FSDP names stay as they were
                 tag = f"mg-{tag}-{self.rollout_precision}"
             self.exp_name = f"{tag}_{self.correction}_s{self.seed}"
         if is_async:
