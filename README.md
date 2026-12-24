@@ -127,7 +127,7 @@ These are the launcher's default paths. Override them with `--hf-checkpoint`, `-
 ```bash
 cd /work/on-policyness
 # the SFT checkpoint's tokenizer and chat template are identical to Qwen3-4B-Instruct-2507's
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 35 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # expect 38 passed
 python scripts/run_retool.py --level strict --dry-run             # inspect the resolved command
 # miles' full argument parsing + validation, in-process (no Ray, no GPUs): catches what would otherwise
 # fail only after `ray job submit`. Run it for every level you are about to launch.
@@ -282,6 +282,18 @@ blocks, the layout of Qwen's own Qwen3-4B-FP8). The trainer stays BF16 from a to
 weight sync re-quantizes the trainer's BF16 weights into the same FP8 blocks (miles'
 `quantizer_fp8.py`). This is mode 1 in miles' low-precision guide, with Qwen3-4B as its reference recipe.
 
+**SGLang patch (applied automatically).** The image's SGLang cannot serve block-wise FP8 Qwen3 as
+shipped. Neither our FP8 copy nor Qwen's own `Qwen3-4B-Instruct-2507-FP8` starts: both fail
+`assert in_dtype in _SUPPORTED_INPUT_DTYPES` at the first forward. The cause is in miles' SGLang fork
+(sglang-miles `0feda416`, "True on-policy training"). `Qwen3Attention.forward` and `Qwen2MLP.forward`
+cast the activation to the projection's `weight.dtype`, and for an FP8 layer that dtype is
+`float8_e4m3fn`. The bug is still present in `dev-202612232259` (SGLang v1.0.1).
+
+`scripts/patch_sglang_fp8.py` makes the cast target `params_dtype` instead (bf16). For BF16 layers the
+two are the same, so BF16 runs behave identically. `run_retool.py` applies the patch before every
+`--rollout-precision fp8` launch. It is idempotent and keeps `<file>.orig`. To check a container by
+hand: `python scripts/patch_sglang_fp8.py --check`.
+
 Everything else matches the FSDP branch: recipe, `--correction tis`, 8 GPUs, TP=1
 rollout engines, offline eval and the wall-clock definition. Megatron itself runs at TP=2, as in MRPD's
 Qwen3-4B preset.
@@ -314,6 +326,19 @@ copies `config.json` from `--hf-checkpoint`, which for FP8 runs is the FP8 copy.
 therefore serves each export with the BF16 SFT config, so every arm is evaluated as the BF16 model it
 trained. Results are labelled by optimizer steps (`eval/iter_<id+1>`), like the FSDP branch, and
 `collect_wallclock.py` reports `backend` and `rollout_precision` columns.
+
+**Verify the FP8 weight sync once, before the first FP8 run.** miles'
+`--check-weight-update-equal` snapshots every engine tensor right after SGLang loads the FP8 checkpoint
+and then overwrites the tensors with garbage. After the first sync it compares the engine's tensors with
+the snapshot, bit for bit. The trainer starts from the same SFT weights, so a pass means two things.
+First, every weight reached the engines. Second, the sync-time quantizer (`fp8_blockwise_cast`) gives
+the same FP8 blocks and scales as `prepare_megatron.py`'s offline conversion. Run it under a throwaway
+name, since the check changes startup time. Stop it once step 1 begins, then delete its run directory:
+
+```bash
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8 \
+  --exp-name wcheck-fp8 --extra-args "--check-weight-update-equal" 2>&1 | tee /work/logs/wcheck-fp8.log
+```
 
 **What to check on the first FP8 steps.**
 - `train_rollout_logprob_abs_diff` should be clearly larger than in `mg-sync-bf16`; that gap is the

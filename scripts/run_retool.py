@@ -490,6 +490,12 @@ def main(args: ScriptArgs):
     if args.check_args:
         _check_args(train_args, train_script, megatron_model_type)
         return
+    if args.rollout_precision == "fp8":
+        # The image's SGLang casts activations to the FP8 weight dtype and crashes; see the module docstring.
+        from patch_sglang_fp8 import patch, sglang_models_dir
+
+        for line in patch(sglang_models_dir()):
+            print(f"[patch_sglang_fp8] {line}")
     _write_run_meta(args, train_args, train_script)
     U = args.create_backend()
     U.execute_train(
