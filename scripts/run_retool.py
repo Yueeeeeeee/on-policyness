@@ -98,9 +98,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     exp_name: str = ""
 
     # --- recipe (MRPD teacher_grpo_math.sh) ---
-    # 0 -> 300 for strict / sync (3 epochs; their wall-clock at 300 steps sets the budget T) and 500 for
-    # the async levels, which take more steps in the same time and are cut at T. The LR is constant, so
-    # this only decides when a run stops.
+    # 0 -> 300 for every level (3 epochs). sync's wall-clock at 300 steps sets the budget T; async levels
+    # usually reach step 300 before T and are not extended past it. The LR is constant, so this only
+    # decides when a run stops.
     num_rollout: int = 0
     rollout_batch_size: int = 64
     n_samples_per_prompt: int = 8
@@ -149,7 +149,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             assert self.backend == "megatron", "fp8 rollout needs --backend megatron (FSDP cannot quantize at sync)"
         is_async = self.level in ("one-step", "fully-async")
         if not self.num_rollout:
-            self.num_rollout = 500 if is_async else 300
+            self.num_rollout = 300
         if not self.max_tokens_per_gpu:
             self.max_tokens_per_gpu = 16384 if is_async else 32768
         if not self.exp_name:

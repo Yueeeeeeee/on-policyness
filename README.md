@@ -96,8 +96,8 @@ FP8 needs no manual step. The launcher patches the image's SGLang before every F
   `one-step-a2_tis_s1234` or `mg-sync-fp8_tis_s1234`.
 - `--exp-name` overrides the name. Use it for ablations and sweeps, otherwise they share a directory
   with the default run.
-- A checkpoint (weights only) is saved every 20 steps. `strict` and `sync` run 300 steps. The async
-  levels run up to 500 steps and are cut at the wall-clock budget T.
+- A checkpoint (weights only) is saved every 20 steps. Every level runs 300 steps (3 epochs). The
+  async levels usually get there before the budget T and are not extended past step 300.
 - **If a run fails**, the launcher's last lines are only a `CalledProcessError`. The real error is
   earlier in the log:
   ```bash
@@ -212,7 +212,7 @@ python scripts/run_retool.py --level sync --correction none --exp-name sync_symm
 - **Reporting:**
   - Plot accuracy vs. hours (main) and vs. steps.
   - Report the best accuracy within budget T, which is `sync`'s time for 300 steps; on Megatron it is
-    `mg-sync-bf16`'s.
+    `mg-sync-bf16`'s. A run that reaches step 300 before T is compared on its 300 steps.
   - Report the time to reach `sync`'s step-300 accuracy.
   - Run ≥ 2–3 seeds per level.
 
