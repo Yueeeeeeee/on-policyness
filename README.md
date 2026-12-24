@@ -315,7 +315,7 @@ done
 # once per node, before the first FP8 run: verify the FP8 weight sync (see below). One step, exits by itself.
 python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8 --num-rollout 1 \
   --exp-name wcheck-fp8 --extra-args "--check-weight-update-equal" 2>&1 | tee /work/logs/wcheck-fp8.log
-grep -n -E "Traceback|Error" /work/logs/wcheck-fp8.log | head   # expect nothing
+grep -o "num_exceed=[0-9]*" /work/logs/wcheck-fp8.log | sort | uniq -c   # expect only num_exceed=0
 rm -rf /work/runs/onpolicyness/wcheck-fp8
 
 python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_tis_s1234.log
@@ -346,13 +346,26 @@ every engine tensor right after SGLang loads the FP8 checkpoint. It then overwri
 garbage. After the first sync it compares the engine's tensors with the snapshot, bit for bit. The
 trainer starts from the same SFT weights, so a pass means two things:
 - every weight reached the engines;
-- the sync-time quantizer (`fp8_blockwise_cast`) gives the same FP8 blocks and scales as
+- the sync-time quantizer (`fp8_blockwise_cast`) gives the same FP8 blocks and scales, up to one-ulp rounding, as
   `prepare_megatron.py`'s offline conversion.
 
 It runs under a throwaway name because the check changes startup time, and the wall-clock runs must
-not include it. A failure stops the run with a traceback. If most tensors differ, the sync is broken.
-If only a few blocks differ slightly, the two quantizers round differently at the edges. That is
-harmless and can be skipped with `--check-weight-update-skip-list`.
+not include it.
+
+**The expected outcome is a "failure" that counts as a pass.** The engine-side comparison is
+bitwise. Unlike the generic weight check, it does not allow quantization error. The offline converter
+and the sync-time quantizer round a few elements per tensor differently, so the check raises
+`check tensor equality failed` and the run stops after the first sync. It never gets to a rollout.
+
+Read the listed tensors instead of the exception. Measured on an H100 (W&B run `csq6o6k5`):
+- The norms, the embedding and some projections were bitwise equal.
+- Every other projection showed `num_exceed=0`, `mean_abs_err` ~1e-13 and `max_abs_err` ≤ 3e-6.
+  That is a handful of one-ulp FP8 flips among tens of millions of elements.
+
+A broken sync looks completely different. Tensors the sync missed keep the garbage written before it,
+so their errors are of order 1 and `num_exceed` is large. Shutdown tracebacks after the check (killed
+engines, `SIGQUIT`) are part of the stop. So are `/freeze_gc` connection-refused tracebacks before
+"fired up".
 
 **What to check on the first FP8 steps.**
 - `train_rollout_logprob_abs_diff` should be clearly larger than in `mg-sync-bf16`; that gap is the
@@ -479,9 +492,11 @@ Megatron branch. Check these on their first steps:
 7. **FP8 rollout (Megatron).**
    - Verified on an H100: with the SGLang patch, the FP8 copy loads, captures CUDA graphs and answers
      correctly.
-   - Not yet run on GPUs: the full FP8 training loop.
-   - Run `wcheck-fp8` first (Megatron section). Then, on the first `mg-sync-fp8` steps, check that
-     `train_rollout_logprob_abs_diff` is above `mg-sync-bf16`'s and stays flat.
+   - Also verified: the first Megatron → SGLang FP8 weight sync reaches every tensor and reproduces
+     the offline FP8 blocks up to one-ulp rounding (`wcheck-fp8`, see the Megatron section).
+   - Not yet run on GPUs: FP8 rollouts and training steps.
+   - On the first `mg-sync-fp8` steps, check that `train_rollout_logprob_abs_diff` is above
+     `mg-sync-bf16`'s and stays flat.
 8. **Restarts.** The default `--no-save-optim` saves weights only. Resuming from such a checkpoint
    silently resets Adam. Pass `--keep-optimizer` if interruptions are likely; otherwise restart a
    failed run from scratch.
