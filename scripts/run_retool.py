@@ -31,8 +31,9 @@ torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
     python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
     python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8   # --actor-gpus 2 by default
 
-Run directories: <level>[-a<actor_gpus> for async]_<correction>_s<seed>, prefixed mg- and suffixed with
-the rollout precision on Megatron, e.g. one-step-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234
+Run directories (also the W&B name): <level>[-a<actor_gpus> for async]_<correction>_s<seed>, with
+fully-async written fa<N> (N = --staleness), prefixed mg- and suffixed with the rollout precision on
+Megatron, e.g. one-step-a2_tis_s1234, fa4-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234
 """
 
 from __future__ import annotations
@@ -152,7 +153,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         if not self.max_tokens_per_gpu:
             self.max_tokens_per_gpu = 16384 if is_async else 32768
         if not self.exp_name:
-            tag = f"fully-async-n{self.staleness}" if self.level == "fully-async" else self.level
+            # fully-async is short-named fa<N> (N = --staleness): fa4-a2_tis_s1234
+            tag = f"fa{self.staleness}" if self.level == "fully-async" else self.level
             if is_async:
                 # the trainer/rollout split is part of the configuration: pilots at different splits must
                 # not share a directory (--load would resume one from the other's checkpoint)

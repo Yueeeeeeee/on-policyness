@@ -66,7 +66,7 @@ resolved command.
 python scripts/run_retool.py --level strict                    2>&1 | tee /work/logs/strict_tis_s1234.log
 python scripts/run_retool.py --level sync                      2>&1 | tee /work/logs/sync_tis_s1234.log
 python scripts/run_retool.py --level one-step                  2>&1 | tee /work/logs/one-step-a2_tis_s1234.log
-python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/logs/fully-async-n2-a2_tis_s1234.log  # also 4, 8
+python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/logs/fa2-a2_tis_s1234.log  # also 4, 8 (fa4-a2_..., fa8-a2_...)
 # more seeds: add --seed 1 / 2 / 3
 ```
 
