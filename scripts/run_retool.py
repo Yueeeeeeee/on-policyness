@@ -494,8 +494,14 @@ def main(args: ScriptArgs):
         # The image's SGLang casts activations to the FP8 weight dtype and crashes; see the module docstring.
         from patch_sglang_fp8 import patch, sglang_models_dir
 
-        for line in patch(sglang_models_dir()):
+        report = patch(sglang_models_dir())
+        for line in report:
             print(f"[patch_sglang_fp8] {line}")
+        if any("pattern not found" in line for line in report):
+            raise SystemExit(
+                "[patch_sglang_fp8] this SGLang no longer has the cast the patch fixes. Check whether the image "
+                "changed (the study pins radixark/miles:dev-202612180536) before launching an FP8 run."
+            )
     _write_run_meta(args, train_args, train_script)
     U = args.create_backend()
     U.execute_train(

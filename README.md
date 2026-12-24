@@ -290,9 +290,14 @@ cast the activation to the projection's `weight.dtype`, and for an FP8 layer tha
 `float8_e4m3fn`. The bug is still present in `dev-202612232259` (SGLang v1.0.1).
 
 `scripts/patch_sglang_fp8.py` makes the cast target `params_dtype` instead (bf16). For BF16 layers the
-two are the same, so BF16 runs behave identically. `run_retool.py` applies the patch before every
-`--rollout-precision fp8` launch. It is idempotent and keeps `<file>.orig`. To check a container by
-hand: `python scripts/patch_sglang_fp8.py --check`.
+two are the same, so BF16 runs behave identically.
+
+**There is nothing to do by hand.** `run_retool.py` applies the patch at the start of every
+`--rollout-precision fp8` launch, in whatever container it runs in, including a freshly created one.
+The patch is idempotent and keeps `<file>.orig`. The first lines of the log show what it did:
+`[patch_sglang_fp8] .../qwen3.py: patched 2 sites` in a new container, `already patched` on a relaunch.
+If the SGLang source has changed and the patch no longer applies, the launcher stops before starting
+Ray, so the run never gets as far as the FP8 assert.
 
 Everything else matches the FSDP branch: recipe, `--correction tis`, 8 GPUs, TP=1
 rollout engines, offline eval and the wall-clock definition. Megatron itself runs at TP=2, as in MRPD's
@@ -306,12 +311,21 @@ for p in bf16 fp8; do
   python scripts/run_retool.py --backend megatron --level sync     --rollout-precision $p --check-args
   python scripts/run_retool.py --backend megatron --level one-step --rollout-precision $p --check-args
 done
-python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_s1234.log
-python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8  2>&1 | tee /work/logs/mg-sync-fp8_s1234.log
+
+# once per node, before the first FP8 run: verify the FP8 weight sync (see below). One step, exits by itself.
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8 --num-rollout 1 \
+  --exp-name wcheck-fp8 --extra-args "--check-weight-update-equal" 2>&1 | tee /work/logs/wcheck-fp8.log
+grep -n -E "Traceback|Error" /work/logs/wcheck-fp8.log | head   # expect nothing
+rm -rf /work/runs/onpolicyness/wcheck-fp8
+
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision bf16 2>&1 | tee /work/logs/mg-sync-bf16_tis_s1234.log
+python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8  2>&1 | tee /work/logs/mg-sync-fp8_tis_s1234.log
 # one-step: --actor-gpus 2 by default (the pilot's winner; must be even, since Megatron runs TP=2)
-python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 2>&1 | tee /work/logs/mg-one-step-a2-bf16_s1234.log
-python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  2>&1 | tee /work/logs/mg-one-step-a2-fp8_s1234.log
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 2>&1 | tee /work/logs/mg-one-step-a2-bf16_tis_s1234.log
+python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  2>&1 | tee /work/logs/mg-one-step-a2-fp8_tis_s1234.log
 ```
+
+The FP8 commands need no extra step: the SGLang patch above is applied by the launcher.
 
 Run directories are named `mg-<level>[-a<actor_gpus>]-<precision>_<correction>_s<seed>`, e.g.
 `mg-sync-fp8_tis_s1234` or `mg-one-step-a2-fp8_tis_s1234`. Step counts and
@@ -327,18 +341,18 @@ therefore serves each export with the BF16 SFT config, so every arm is evaluated
 trained. Results are labelled by optimizer steps (`eval/iter_<id+1>`), like the FSDP branch, and
 `collect_wallclock.py` reports `backend` and `rollout_precision` columns.
 
-**Verify the FP8 weight sync once, before the first FP8 run.** miles'
-`--check-weight-update-equal` snapshots every engine tensor right after SGLang loads the FP8 checkpoint
-and then overwrites the tensors with garbage. After the first sync it compares the engine's tensors with
-the snapshot, bit for bit. The trainer starts from the same SFT weights, so a pass means two things.
-First, every weight reached the engines. Second, the sync-time quantizer (`fp8_blockwise_cast`) gives
-the same FP8 blocks and scales as `prepare_megatron.py`'s offline conversion. Run it under a throwaway
-name, since the check changes startup time. Stop it once step 1 begins, then delete its run directory:
+**The FP8 weight-sync check (`wcheck-fp8` above).** miles' `--check-weight-update-equal` snapshots
+every engine tensor right after SGLang loads the FP8 checkpoint. It then overwrites the tensors with
+garbage. After the first sync it compares the engine's tensors with the snapshot, bit for bit. The
+trainer starts from the same SFT weights, so a pass means two things:
+- every weight reached the engines;
+- the sync-time quantizer (`fp8_blockwise_cast`) gives the same FP8 blocks and scales as
+  `prepare_megatron.py`'s offline conversion.
 
-```bash
-python scripts/run_retool.py --backend megatron --level sync --rollout-precision fp8 \
-  --exp-name wcheck-fp8 --extra-args "--check-weight-update-equal" 2>&1 | tee /work/logs/wcheck-fp8.log
-```
+It runs under a throwaway name because the check changes startup time, and the wall-clock runs must
+not include it. A failure stops the run with a traceback. If most tensors differ, the sync is broken.
+If only a few blocks differ slightly, the two quantizers round differently at the edges. That is
+harmless and can be skipped with `--check-weight-update-skip-list`.
 
 **What to check on the first FP8 steps.**
 - `train_rollout_logprob_abs_diff` should be clearly larger than in `mg-sync-bf16`; that gap is the
@@ -462,7 +476,13 @@ Megatron branch. Check these on their first steps:
 6. **Throughput.** If the SGLang logs show frequent KV retraction at 16k context, cap in-flight
    requests with `--sglang-server-concurrency`. MRPD hit this; see the notes in its
    `teacher_grpo_math.sh`.
-7. **Restarts.** The default `--no-save-optim` saves weights only. Resuming from such a checkpoint
+7. **FP8 rollout (Megatron).**
+   - Verified on an H100: with the SGLang patch, the FP8 copy loads, captures CUDA graphs and answers
+     correctly.
+   - Not yet run on GPUs: the full FP8 training loop.
+   - Run `wcheck-fp8` first (Megatron section). Then, on the first `mg-sync-fp8` steps, check that
+     `train_rollout_logprob_abs_diff` is above `mg-sync-bf16`'s and stays flat.
+8. **Restarts.** The default `--no-save-optim` saves weights only. Resuming from such a checkpoint
    silently resets Adam. Pass `--keep-optimizer` if interruptions are likely; otherwise restart a
    failed run from scratch.
 

@@ -1,8 +1,8 @@
-"""Make the image's SGLang serve block-wise FP8 Qwen3 checkpoints. run_retool.py applies this before
-every --rollout-precision fp8 launch, so you never need to run it by hand.
+"""Make the image's SGLang serve block-wise FP8 Qwen3 checkpoints.
 
-    python scripts/patch_sglang_fp8.py            # patch the SGLang this python imports
-    python scripts/patch_sglang_fp8.py --check    # report only; exit 1 if a patch is still needed
+Nobody runs this by hand. run_retool.py imports patch() and applies it at the start of every
+--rollout-precision fp8 launch, in any container, including a fresh one. It stops the launch if the
+patch no longer applies. The command-line entry point below is for debugging only.
 
 The bug is in miles' SGLang fork (sglang-miles, "True on-policy training", 0feda416). It is present in
 radixark/miles:dev-202612180536 (SGLang 6fbfaf2) and dev-202612232259 (v1.0.1). Qwen3Attention.forward
