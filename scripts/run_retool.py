@@ -281,6 +281,12 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
             attention_softmax_in_fp32=True,
             attention_backend="flash",
             update_weight_buffer_size=512 * 1024 * 1024,
+            # Same metrics and pi_old pipeline as FSDP. FSDP always runs the actor's forward-only pass and logs
+            # rollout/entropy and rollout/log_probs from it. Megatron auto-skips that pass when one optimizer
+            # step per rollout makes it redundant, which drops both metrics; entropy is the study's drift
+            # diagnostic. --use-rollout-entropy only adds entropy to that pass (no loss uses it) and keeps the
+            # pass on. Measured cost on FSDP: ~10 s of a ~390 s step.
+            use_rollout_entropy=True,
         )
     else:
         backend = _flags(

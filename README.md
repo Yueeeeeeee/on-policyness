@@ -303,6 +303,16 @@ Everything else matches the FSDP branch: recipe, `--correction tis`, 8 GPUs, TP=
 rollout engines, offline eval and the wall-clock definition. Megatron itself runs at TP=2, as in MRPD's
 Qwen3-4B preset.
 
+The metrics match too. miles skips Megatron's forward-only scoring pass on its own whenever one
+optimizer step per rollout makes the pass redundant. Without that pass there is no `rollout/entropy`
+and no `rollout/log_probs`. Entropy is this study's drift diagnostic.
+
+The launcher therefore passes `--use-rollout-entropy`. That keeps the pass and adds entropy to it, as
+FSDP always does. No loss term reads it, and on FSDP the pass costs about 10 s of a 390 s step.
+
+Megatron runs launched before this flag was added (2026-12-24) have no `rollout/entropy`.
+Restart them.
+
 ```bash
 # once: BF16 torch_dist for the trainer, block-wise FP8 HF copy for SGLang (both next to the SFT ckpt)
 python scripts/prepare_megatron.py
