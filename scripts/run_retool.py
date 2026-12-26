@@ -325,7 +325,18 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
             pause_generation_mode="retract",
         )
 
-    env: dict[str, str] = {"RETOOL_SANDBOX_CONCURRENCY": os.environ.get("RETOOL_SANDBOX_CONCURRENCY", "128")}
+    env: dict[str, str] = {
+        "RETOOL_SANDBOX_CONCURRENCY": os.environ.get("RETOOL_SANDBOX_CONCURRENCY", "128"),
+        # Mooncake ships two copies of a Go-built libetcd_wrapper.so (mooncake/ and the wheel's .libs/).
+        # Importing mooncake loads a Go runtime into every Ray worker even though this study never uses
+        # Mooncake (object store = ray, no output store). Its idle GC crashed the RolloutExecutor of
+        # fa8/fa16 on a corrupted goroutine stack ("fatal error: unknown caller pc" / SIGSEGV in
+        # runtime.scanstack). GOGC=off stops that GC, including the forced GC every 2 minutes, so the
+        # idle runtime never scans its stacks. GOMEMLIMIT still lets Go programs that do allocate, such
+        # as wandb-core, collect when they near 2 GiB. Neither touches the training math.
+        "GOGC": "off",
+        "GOMEMLIMIT": "2GiB",
+    }
     strict = ""
     if args.level == "strict":
         plan = build_true_on_policy_launch_plan(

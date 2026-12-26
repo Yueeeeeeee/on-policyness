@@ -103,6 +103,10 @@ FP8 needs no manual step. The launcher patches the image's SGLang before every F
   ```bash
   grep -n -m 5 -E "Traceback|Error|error:" /work/logs/<name>.log
   ```
+  A `RolloutExecutor` dying with Go frames (`fatal error: unknown caller pc`, or `SIGSEGV` in
+  `runtime.scanstack`) was the idle Go runtime that Mooncake's `libetcd_wrapper.so` loads. It hit
+  fa8 and fa16. The launcher now sets `GOGC=off GOMEMLIMIT=2GiB` for every worker, so a run started
+  before that change needs `git pull` before it restarts.
 - **Restarting.** The same command resumes from the latest checkpoint in the run's directory, with
   Adam reset unless the run used `--keep-optimizer`.
 - **To start over**, for example after a code change that affects the run, delete the directory
