@@ -123,6 +123,10 @@ python scripts/run_retool.py --backend megatron --level fully-async --staleness 
   is then bounded only by dropping stale groups after generation, so more groups can be filtered than
   in the gated run. `--submit-gate off` with k = 1 (named `-nogate`) separates the gate's effect
   from k's.
+- **300 steps still means 300 rollout batches** (3 epochs), i.e. 300·k optimizer steps. miles logs
+  `train/*` at `train/step` = rollout·k + j, so compare runs against `rollout/step`, not `train/step`.
+- π_old for the PPO ratio and the TIS weight is computed once per batch, before the first of the k
+  steps, so r drifts away from 1 over the batch while w is defined as at k = 1.
 - k must divide 512. At k = 1 names and flags are unchanged, so existing runs resume in place.
 
 FP8 needs no manual step. The launcher patches the image's SGLang before every FP8 launch; see
@@ -177,7 +181,7 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 | `*-spr<k>` | `pg_clipfrac`, `ppo_kl` > 0, growing with k |
 | `strict` | `train_rollout_logprob_abs_diff` and `rollout/decode_prefill/abs_diff_max` exactly 0 |
 | `sync` | `train_rollout_logprob_abs_diff` small and non-zero (~0.008–0.01) |
-| `one-step` | weight-version lag exactly 1 |
+| `one-step` | weight-version lag exactly 1 (Megatron `-spr<k>`: exactly k) |
 | `fully-async` | staleness under `rollout/fully_async/*` ≤ N (Megatron `-spr<k>`: ≤ N·k optimizer steps) |
 | `mg-*-fp8` | `train_rollout_logprob_abs_diff` ~5× the BF16 run's (≈0.04 vs 0.008) and flat |
 | every run | `rollout/entropy` ≈ 0.12 and flat; a steady rise is the drift described below |
