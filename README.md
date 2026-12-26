@@ -73,7 +73,7 @@ python scripts/run_retool.py --level fully-async --staleness 2 2>&1 | tee /work/
 For seed 1234 the strict run already exists as `strict_rollout-logprobs_s1234`. Under strict the
 correction has no effect, so do not rerun it.
 
-### 5. Megatron: BF16 / FP8 rollout × sync / one-step
+### 5. Megatron: BF16 / FP8 rollout × sync / one-step, plus FP8 fully-async
 
 ```bash
 python scripts/prepare_megatron.py      # once: BF16 torch_dist for the trainer + block-wise FP8 copy for SGLang
@@ -85,7 +85,17 @@ python scripts/run_retool.py --backend megatron --level sync     --rollout-preci
 python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8  2>&1 | tee /work/logs/mg-sync-fp8_tis_s1234.log
 python scripts/run_retool.py --backend megatron --level one-step --rollout-precision bf16 2>&1 | tee /work/logs/mg-one-step-a2-bf16_tis_s1234.log
 python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8  2>&1 | tee /work/logs/mg-one-step-a2-fp8_tis_s1234.log
+
+# FP8 fully-async: N (--staleness) is free to choose; the run is named mg-fa<N>-a2-fp8_tis_s1234
+N=2
+python scripts/run_retool.py --backend megatron --level fully-async --staleness $N --rollout-precision fp8 --check-args
+python scripts/run_retool.py --backend megatron --level fully-async --staleness $N --rollout-precision fp8 2>&1 | tee /work/logs/mg-fa${N}-a2-fp8_tis_s1234.log
 ```
+
+The fully-async run uses the same 2 trainer / 6 rollout split and the same FP8 weight sync as
+`mg-one-step-a2-fp8`. It has no BF16 Megatron counterpart. Compare it within the Megatron branch,
+against `mg-one-step-a2-fp8` and `mg-sync-fp8`. FSDP's `fa<N>-a2` at the same N is only a loose
+reference, because the backend differs.
 
 FP8 needs no manual step. The launcher patches the image's SGLang before every FP8 launch; see
 [FP8 notes](#fp8-notes).

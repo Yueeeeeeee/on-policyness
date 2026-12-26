@@ -22,14 +22,16 @@ The off-policy correction (--correction, default tis: PPO clip 0.2/0.28 against 
 plus a truncated IS weight at 2.0) is held fixed across levels. Under `strict` the trainer's and the
 engine's log-probs are bitwise equal, so all three choices coincide there.
 
-Megatron branch (--backend megatron): BF16 vs FP8 rollout x sync vs async. FP8 rollout is only
-available on Megatron (FSDP rejects FP8 checkpoints and does not quantize at weight sync). SGLang loads
-the block-wise FP8 checkpoint (scripts/prepare_megatron.py makes it), the trainer stays BF16 from the
-torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8 blocks.
+Megatron branch (--backend megatron): BF16 vs FP8 rollout x sync vs one-step, plus FP8 fully-async.
+FP8 rollout is only available on Megatron (FSDP rejects FP8 checkpoints and does not quantize at
+weight sync). SGLang loads the block-wise FP8 checkpoint (scripts/prepare_megatron.py makes it), the
+trainer stays BF16 from the torch_dist checkpoint, and every weight sync re-quantizes to 128x128 FP8
+blocks.
 
     python scripts/run_retool.py --backend megatron --level sync
     python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
     python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8   # --actor-gpus 2 by default
+    python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --rollout-precision fp8
 
 Run directories (also the W&B name): <level>[-a<actor_gpus> for async]_<correction>_s<seed>, with
 fully-async written fa<N> (N = --staleness), prefixed mg- and suffixed with the rollout precision on
