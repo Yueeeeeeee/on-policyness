@@ -76,7 +76,7 @@ correction has no effect, so do not rerun it.
 ### 5. Megatron: BF16 / FP8 rollout × sync / one-step, plus FP8 fully-async
 
 ```bash
-python scripts/prepare_megatron.py      # once: BF16 torch_dist for the trainer + block-wise FP8 copy for SGLang
+python scripts/prepare_megatron.py      # once per node (/work is per node): BF16 torch_dist for the trainer + block-wise FP8 copy for SGLang
 for p in bf16 fp8; do for lvl in sync one-step; do
   python scripts/run_retool.py --backend megatron --level $lvl --rollout-precision $p --check-args
 done; done

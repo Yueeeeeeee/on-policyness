@@ -503,6 +503,17 @@ def main(args: ScriptArgs):
     train_args, env, train_script = build_train_args(args)
     # Megatron needs the architecture flags; miles' launcher splices them in from this model type
     megatron_model_type = get_megatron_model_type(args.model_name) if args.backend == "megatron" else None
+    if args.backend == "megatron" and not args.dry_run:
+        # /work is per node: a node that never ran prepare_megatron.py has neither checkpoint, and HF then
+        # misreads the missing FP8 path as a Hub repo id ("Repo id must be in the form ...").
+        needed = [Path(args.ref_load) / "latest_checkpointed_iteration.txt"]
+        if args.rollout_precision == "fp8":
+            needed.append(Path(args.fp8_checkpoint) / "config.json")
+        if missing := [str(p) for p in needed if not p.exists()]:
+            raise SystemExit(
+                f"[run_retool] missing {', '.join(missing)}. Run `python scripts/prepare_megatron.py` once on "
+                "this node (it converts the BF16 torch_dist and the FP8 copy, and skips what already exists)."
+            )
     if args.dry_run:
         print(train_script, f"megatron_model_type={megatron_model_type}")
         print(json.dumps(env))
