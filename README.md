@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 38 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 52 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -96,6 +96,34 @@ The fully-async run uses the same 2 trainer / 6 rollout split and the same FP8 w
 `mg-one-step-a2-fp8`. It has no BF16 Megatron counterpart. Compare it within the Megatron branch,
 against `mg-one-step-a2-fp8` and `mg-sync-fp8`. FSDP's `fa<N>-a2` at the same N is only a loose
 reference, because the backend differs.
+
+**Stacking off-policy effects: `--steps-per-rollout k`** (Megatron, any level). The 512 samples of a
+rollout batch are split into k mini-batches of 512 / k, one optimizer step each, every sample used once
+(miles `--num-steps-per-rollout`; not PPO multi-epoch). Mini-batch j is trained on a policy j steps
+newer than the one that generated it, so the PPO clip becomes active (`pg_clipfrac` > 0). This adds to
+the FP8 mismatch and the async staleness. Training compute per batch is unchanged.
+
+```bash
+K=4; N=2
+python scripts/run_retool.py --backend megatron --level sync        --steps-per-rollout $K --rollout-precision fp8   # mg-sync-spr4-fp8_tis_s1234
+python scripts/run_retool.py --backend megatron --level one-step    --steps-per-rollout $K --rollout-precision fp8   # mg-one-step-a2-spr4-fp8_tis_s1234
+python scripts/run_retool.py --backend megatron --level fully-async --staleness $N --steps-per-rollout $K --rollout-precision fp8 --check-args
+python scripts/run_retool.py --backend megatron --level fully-async --staleness $N --steps-per-rollout $K --rollout-precision fp8 2>&1 | tee /work/logs/mg-fa${N}-a2-spr${K}-fp8_tis_s1234.log
+# k = 1 control for the fully-async run without the submission gate (see below): mg-fa2-a2-nogate-fp8_tis_s1234
+python scripts/run_retool.py --backend megatron --level fully-async --staleness $N --submit-gate off --rollout-precision fp8
+```
+
+- **`--staleness N` is always in rollout batches.** miles counts weight versions differently per
+  backend: FSDP bumps the version once per weight push, Megatron once per `optimizer.step()`. With
+  k > 1 a Megatron batch is k versions, so the launcher passes `--max-weight-staleness N*k` (FSDP: N).
+  `mg-fa2-a2-spr4` therefore allows the same 2 batches of lag as `mg-fa2-a2`, and the staleness under
+  `rollout/fully_async/*` reads in optimizer steps (≤ N·k).
+- **No submission gate with k > 1.** miles allows `--async-submit-within-staleness` only with one
+  optimizer step per rollout, so the launcher drops it (`--submit-gate auto`: on iff k = 1). Staleness
+  is then bounded only by dropping stale groups after generation, so more groups can be filtered than
+  in the gated run. `--submit-gate off` with k = 1 (named `-nogate`) separates the gate's effect
+  from k's.
+- k must divide 512. At k = 1 names and flags are unchanged, so existing runs resume in place.
 
 FP8 needs no manual step. The launcher patches the image's SGLang before every FP8 launch; see
 [FP8 notes](#fp8-notes).
@@ -145,11 +173,12 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 
 | Run | Expect |
 |---|---|
-| every run | `pg_clipfrac` = `ppo_kl` = 0 (one optimizer step per rollout); `tis_clipfrac` near 0 |
+| every run with k = 1 | `pg_clipfrac` = `ppo_kl` = 0 (one optimizer step per rollout); `tis_clipfrac` near 0 |
+| `*-spr<k>` | `pg_clipfrac`, `ppo_kl` > 0, growing with k |
 | `strict` | `train_rollout_logprob_abs_diff` and `rollout/decode_prefill/abs_diff_max` exactly 0 |
 | `sync` | `train_rollout_logprob_abs_diff` small and non-zero (~0.008–0.01) |
 | `one-step` | weight-version lag exactly 1 |
-| `fully-async` | staleness under `rollout/fully_async/*` ≤ N |
+| `fully-async` | staleness under `rollout/fully_async/*` ≤ N (Megatron `-spr<k>`: ≤ N·k optimizer steps) |
 | `mg-*-fp8` | `train_rollout_logprob_abs_diff` ~5× the BF16 run's (≈0.04 vs 0.008) and flat |
 | every run | `rollout/entropy` ≈ 0.12 and flat; a steady rise is the drift described below |
 
@@ -166,8 +195,9 @@ MRPD's ReTool math expert, starting from `baohao/Math_Qwen3-4B-Instruct-2507_SFT
 `baohao/math-train` (6400 problems):
 - GRPO with 64 prompts × 8 samples, lr 1e-6 constant, temperature 1, no KL or entropy term.
 - 16 turns / 16 tool calls, 16384 tokens per trajectory.
-- **One optimizer step per rollout.** Any distance between the behaviour and target policies therefore
-  comes only from train/inference mismatch or staleness, never from multi-epoch PPO drift.
+- **One optimizer step per rollout** in every main-table run. Any distance between the behaviour and
+  target policies therefore comes only from train/inference mismatch or staleness, never from
+  multi-epoch PPO drift. The Megatron `-spr<k>` runs add intra-batch drift on purpose (section 5).
 
 ### Off-policy correction: `--correction tis` (default, all levels)
 
@@ -177,7 +207,7 @@ https://fengyao.notion.site/off-policy-rl, the same as slime's `--use-tis` and v
 - r = π_θ / π_trainer(θ_old), clipped at 0.2 / 0.28.
 - w = clamp(π_trainer(θ_old) / π_rollout, 0, 2), detached, multiplied onto the clipped loss.
 
-With one step per rollout r ≡ 1, so mismatch and staleness enter only through w, symmetrically in
+With one step per rollout (k = 1, all main runs) r ≡ 1, so mismatch and staleness enter only through w, symmetrically in
 the sign of the advantage. π_trainer(θ_old) comes from the actor's forward-only pass. FSDP always runs
 that pass. On Megatron the launcher keeps it with `--use-rollout-entropy`, which also logs
 `rollout/entropy`.

@@ -32,10 +32,14 @@ blocks.
     python scripts/run_retool.py --backend megatron --level sync     --rollout-precision fp8
     python scripts/run_retool.py --backend megatron --level one-step --rollout-precision fp8   # --actor-gpus 2 by default
     python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --rollout-precision fp8
+    # k optimizer steps per rollout batch (512 / k samples each); Megatron passes --max-weight-staleness N*k
+    python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --steps-per-rollout 4 --rollout-precision fp8
 
-Run directories (also the W&B name): <level>[-a<actor_gpus> for async]_<correction>_s<seed>, with
-fully-async written fa<N> (N = --staleness), prefixed mg- and suffixed with the rollout precision on
-Megatron, e.g. one-step-a2_tis_s1234, fa4-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234
+Run directories (also the W&B name): <level>[-a<actor_gpus> for async][-spr<k> | -nogate]_<correction>_s<seed>,
+with fully-async written fa<N> (N = --staleness), prefixed mg- and suffixed with the rollout precision on
+Megatron, e.g. one-step-a2_tis_s1234, fa4-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234,
+mg-fa2-a2-spr4-fp8_tis_s1234. -spr<k> appears only for k > 1, -nogate only for a k = 1 fully-async run
+with --submit-gate off.
 """
 
 from __future__ import annotations
@@ -61,8 +65,22 @@ Level = Literal["strict", "sync", "one-step", "fully-async"]
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     level: Level = "sync"
-    # fully-async only: --max-weight-staleness, also enforced at submission (AReaL bound).
+    # fully-async only: the staleness bound N, in rollout batches (weight pushes). The launcher converts
+    # it to miles' --max-weight-staleness, whose unit is the version number the trainer pushes: FSDP
+    # bumps it once per push, Megatron once per optimizer step (megatron_utils/model.py,
+    # bump_weight_version). So FSDP passes N and Megatron passes N * steps_per_rollout; with one step per
+    # rollout the two agree.
     staleness: int = 2
+    # optimizer steps per rollout batch (miles --num-steps-per-rollout): the 512 samples are split into k
+    # mini-batches of 512 / k and each sample is used once. Same training compute as k = 1; the PPO
+    # ratio is no longer 1 after the first mini-batch, so the 0.2/0.28 clip starts to act (intra-batch
+    # off-policyness, on top of mismatch and staleness).
+    steps_per_rollout: int = 1
+    # fully-async only: gate submission on the staleness bound (--async-submit-within-staleness, AReaL).
+    # auto = on when steps_per_rollout == 1. miles forbids it with more than one optimizer step per
+    # rollout, so k > 1 runs bound staleness only by dropping stale groups. Pass off with k = 1 for the
+    # matching control run (named ...-nogate).
+    submit_gate: Literal["auto", "on", "off"] = "auto"
     # tis (the study's choice): decoupled PPO. The 0.2/0.28 clip is taken against the trainer's own
     #      recompute (r == 1 with one step per rollout); mismatch and staleness enter only through the
     #      detached weight clamp(pi_trainer / pi_rollout, 0, 2.0), the same for both signs of A.
@@ -154,6 +172,15 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             self.num_rollout = 300
         if not self.max_tokens_per_gpu:
             self.max_tokens_per_gpu = 16384 if is_async else 32768
+        samples = self.rollout_batch_size * self.n_samples_per_prompt
+        assert self.steps_per_rollout >= 1 and samples % self.steps_per_rollout == 0, (
+            f"--steps-per-rollout {self.steps_per_rollout} must divide the {samples} samples of a rollout"
+        )
+        if self.submit_gate == "auto":
+            self.submit_gate = "on" if self.steps_per_rollout == 1 else "off"
+        assert not (self.submit_gate == "on" and self.steps_per_rollout > 1), (
+            "miles' --async-submit-within-staleness needs one optimizer step per rollout; use --submit-gate off"
+        )
         if not self.exp_name:
             # fully-async is short-named fa<N> (N = --staleness): fa4-a2_tis_s1234
             tag = f"fa{self.staleness}" if self.level == "fully-async" else self.level
@@ -161,6 +188,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 # the trainer/rollout split is part of the configuration: pilots at different splits must
                 # not share a directory (--load would resume one from the other's checkpoint)
                 tag = f"{tag}-a{self.actor_gpus}"
+            if self.steps_per_rollout > 1:
+                tag = f"{tag}-spr{self.steps_per_rollout}"  # e.g. mg-fa4-a2-spr4-fp8_tis_s1234
+            elif self.level == "fully-async" and self.submit_gate == "off":
+                tag = f"{tag}-nogate"
             if self.backend == "megatron":
                 # e.g. mg-sync-fp8_tis_s1234; FSDP names stay as they were
                 tag = f"mg-{tag}-{self.rollout_precision}"
@@ -216,9 +247,11 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         num_rollout=args.num_rollout,
         rollout_batch_size=args.rollout_batch_size,
         n_samples_per_prompt=args.n_samples_per_prompt,
-        # one optimizer step per rollout: in sync mode the PPO ratio starts at 1, so any distance between
-        # behaviour and target policy comes only from mismatch (sync) or staleness (async)
-        global_batch_size=args.rollout_batch_size * args.n_samples_per_prompt,
+        # k = 1 (default): one optimizer step per rollout, so the PPO ratio starts at 1 and any distance
+        # between behaviour and target policy comes only from mismatch (sync) or staleness (async).
+        # k > 1: k mini-batches of 512 / k, which adds intra-batch off-policyness.
+        global_batch_size=args.rollout_batch_size * args.n_samples_per_prompt // args.steps_per_rollout,
+        num_steps_per_rollout=args.steps_per_rollout if args.steps_per_rollout > 1 else None,
         max_seq_len=args.max_seq_len,
         rollout_max_response_len=args.max_seq_len,
         rollout_temperature=args.temperature,
@@ -322,8 +355,9 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         placement += _flags(
             fully_async=True,
             update_weights_interval=1,
-            max_weight_staleness=args.staleness,
-            async_submit_within_staleness=True,
+            # --staleness is in rollout batches; Megatron's version counts optimizer steps (see ScriptArgs)
+            max_weight_staleness=args.staleness * (args.steps_per_rollout if megatron else 1),
+            async_submit_within_staleness=args.submit_gate == "on",
             pause_generation_mode="retract",
         )
 
@@ -428,6 +462,8 @@ def _check_args(train_args: str, train_script: str, megatron_model_type: str | N
     print(
         f"OK: {train_script} global_batch_size={parsed.global_batch_size} colocate={parsed.colocate} "
         f"fully_async={parsed.fully_async} max_weight_staleness={parsed.max_weight_staleness} "
+        f"num_steps_per_rollout={parsed.num_steps_per_rollout} "
+        f"async_submit_within_staleness={parsed.async_submit_within_staleness} "
         f"use_tis={parsed.use_tis} use_rollout_logprobs={parsed.use_rollout_logprobs} "
         f"true_on_policy_mode={parsed.true_on_policy_mode} "
         f"recompute_logprobs_via_prefill={parsed.recompute_logprobs_via_prefill} "
