@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 52 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 59 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -129,6 +129,29 @@ python scripts/run_retool.py --backend megatron --level fully-async --staleness 
   steps, so r drifts away from 1 over the batch while w is defined as at k = 1.
 - k must divide 512. At k = 1 names and flags are unchanged, so existing runs resume in place.
 
+**FP8 KV cache: `--kv-cache-dtype fp8_e4m3`** (any non-strict level; named `-kv8`). The FP8 rollout
+above quantizes only weights and linear-layer inputs; its KV cache is BF16 (`KV Cache is allocated.
+dtype: torch.bfloat16` in the SGLang log). Decode is bound by reading that cache (≈0.05 ms per 1k cached
+tokens, ≈2.9 TB/s), and fully-async engines sit above 90% KV usage about half the time, so halving KV
+bytes is expected to speed rollout up ≈1.4–1.8× and to make fully-async trainer-bound (Megatron fa4
+≈240 → ≈170 s/step). On fa3 with head_dim 128, SGLang also casts Q to FP8 and runs QKᵀ and PV on FP8
+tensor cores with K/V scales of 1.0 (the checkpoint has no calibrated scales), so train/rollout
+mismatch grows on top of FP8 weights.
+
+```bash
+python scripts/run_retool.py --backend megatron --level sync        --rollout-precision fp8 --kv-cache-dtype fp8_e4m3   # mg-sync-fp8-kv8_tis_s1234
+python scripts/run_retool.py --backend megatron --level one-step    --rollout-precision fp8 --kv-cache-dtype fp8_e4m3   # mg-one-step-a2-fp8-kv8_tis_s1234
+python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --rollout-precision fp8 --kv-cache-dtype fp8_e4m3   # mg-fa2-a2-fp8-kv8_tis_s1234
+python scripts/run_retool.py --backend megatron --level fully-async --staleness 4 --rollout-precision fp8 --kv-cache-dtype fp8_e4m3   # mg-fa4-a2-fp8-kv8_tis_s1234
+```
+
+Compare each against the same command without `-kv8`. In the first SGLang log lines check `KV Cache is
+allocated. dtype: torch.float8_e4m3fn` with about twice the `#tokens`. Over the first 20–30 steps compare:
+- `perf/rollout_time`, `perf/step_time`, `perf/train_wait_time`;
+- retractions (`KV cache pool is full`);
+- `rollout/prefix_cache_hit_rate`;
+- `train_rollout_logprob_abs_diff`, `rollout/entropy`.
+
 FP8 needs no manual step. The launcher patches the image's SGLang before every FP8 launch; see
 [FP8 notes](#fp8-notes).
 
@@ -184,6 +207,7 @@ python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/
 | `one-step` | weight-version lag exactly 1 (Megatron `-spr<k>`: exactly k) |
 | `fully-async` | staleness under `rollout/fully_async/*` ≤ N (Megatron `-spr<k>`: ≤ N·k optimizer steps) |
 | `mg-*-fp8` | `train_rollout_logprob_abs_diff` ~5× the BF16 run's (≈0.04 vs 0.008) and flat |
+| `*-kv8` | SGLang log `KV Cache is allocated. dtype: torch.float8_e4m3fn`, ~2× `#tokens`; `abs_diff` above the FP8 run's ≈0.039 and flat |
 | every run | `rollout/entropy` ≈ 0.12 and flat; a steady rise is the drift described below |
 
 If the SGLang logs show frequent KV retraction at 16k context, cap in-flight requests with

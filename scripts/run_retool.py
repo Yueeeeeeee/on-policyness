@@ -34,12 +34,14 @@ blocks.
     python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --rollout-precision fp8
     # k optimizer steps per rollout batch (512 / k samples each); Megatron passes --max-weight-staleness N*k
     python scripts/run_retool.py --backend megatron --level fully-async --staleness 2 --steps-per-rollout 4 --rollout-precision fp8
+    # FP8 KV cache on top of FP8 weights (FP8 attention on fa3)
+    python scripts/run_retool.py --backend megatron --level fully-async --staleness 4 --rollout-precision fp8 --kv-cache-dtype fp8_e4m3
 
 Run directories (also the W&B name): <level>[-a<actor_gpus> for async][-spr<k> | -nogate]_<correction>_s<seed>,
 with fully-async written fa<N> (N = --staleness), prefixed mg- and suffixed with the rollout precision on
 Megatron, e.g. one-step-a2_tis_s1234, fa4-a2_tis_s1234, mg-one-step-a2-fp8_tis_s1234,
 mg-fa2-a2-spr4-fp8_tis_s1234. -spr<k> appears only for k > 1, -nogate only for a k = 1 fully-async run
-with --submit-gate off.
+with --submit-gate off, and -kv8 is appended for --kv-cache-dtype fp8_e4m3 (mg-fa4-a2-fp8-kv8_tis_s1234).
 """
 
 from __future__ import annotations
@@ -102,6 +104,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # fsdp: the four on-policyness levels. megatron: the precision branch (bf16 / fp8 rollout).
     backend: Literal["fsdp", "megatron"] = "fsdp"
     rollout_precision: Literal["bf16", "fp8"] = "bf16"
+    # SGLang KV cache dtype (--sglang-kv-cache-dtype). auto keeps BF16. fp8_e4m3 halves KV bytes and doubles
+    # the cache's token capacity; on fa3 (head_dim 128) SGLang then also casts Q to FP8 and runs QK^T and PV
+    # on FP8 tensor cores, with per-layer K/V scales of 1.0 (no calibrated scales in the checkpoint). The
+    # trainer stays BF16, so this adds train/rollout mismatch on top of FP8 weights. Named ...-kv8.
+    kv_cache_dtype: Literal["auto", "fp8_e4m3"] = "auto"
     # megatron only: BF16 trainer weights (torch_dist) and the FP8 copy SGLang serves for fp8 rollout;
     # both made by scripts/prepare_megatron.py
     ref_load: str = "/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT_torch_dist"
@@ -167,6 +174,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             assert self.level != "strict", "strict (true on-policy) needs --backend fsdp in this miles"
         if self.rollout_precision == "fp8":
             assert self.backend == "megatron", "fp8 rollout needs --backend megatron (FSDP cannot quantize at sync)"
+        if self.kv_cache_dtype != "auto":
+            assert self.level != "strict", "strict needs a BF16 KV cache (bitwise train/rollout equality)"
         is_async = self.level in ("one-step", "fully-async")
         if not self.num_rollout:
             self.num_rollout = 300
@@ -195,6 +204,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             if self.backend == "megatron":
                 # e.g. mg-sync-fp8_tis_s1234; FSDP names stay as they were
                 tag = f"mg-{tag}-{self.rollout_precision}"
+            if self.kv_cache_dtype == "fp8_e4m3":
+                tag = f"{tag}-kv8"  # e.g. mg-fa4-a2-fp8-kv8_tis_s1234
             self.exp_name = f"{tag}_{self.correction}_s{self.seed}"
         if is_async:
             assert 0 < self.actor_gpus < self.num_gpus_per_node, "actor_gpus must leave GPUs for rollout"
@@ -295,6 +306,7 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
         sglang_attention_backend="fa3",
         sglang_chunked_prefill_size=args.chunked_prefill_size or None,
         sglang_server_concurrency=args.sglang_server_concurrency or None,
+        sglang_kv_cache_dtype=None if args.kv_cache_dtype == "auto" else args.kv_cache_dtype,
     )
 
     if megatron:
@@ -469,6 +481,7 @@ def _check_args(train_args: str, train_script: str, megatron_model_type: str | N
         f"recompute_logprobs_via_prefill={parsed.recompute_logprobs_via_prefill} "
         f"retool_max_turns={retool.retool_max_turns} retool_max_tool_calls={retool.retool_max_tool_calls} "
         f"max_seq_len={parsed.max_seq_len} train_backend={parsed.train_backend} "
+        f"sglang_kv_cache_dtype={parsed.sglang_kv_cache_dtype} "
         f"hf_checkpoint={parsed.hf_checkpoint} save_hf={parsed.save_hf}"
     )
 

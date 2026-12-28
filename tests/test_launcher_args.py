@@ -126,3 +126,33 @@ def test_rejects_gate_with_several_steps(R):
 def test_rejects_k_not_dividing_the_batch(R):
     with pytest.raises(AssertionError, match="must divide"):
         R.ScriptArgs(level="sync", steps_per_rollout=3)
+
+
+@pytest.mark.parametrize(
+    "kw,name",
+    [
+        (dict(level="sync"), "mg-sync-fp8-kv8_tis_s1234"),
+        (dict(level="one-step"), "mg-one-step-a2-fp8-kv8_tis_s1234"),
+        (dict(level="fully-async", staleness=2), "mg-fa2-a2-fp8-kv8_tis_s1234"),
+        (dict(level="fully-async", staleness=4), "mg-fa4-a2-fp8-kv8_tis_s1234"),
+        (dict(level="fully-async", staleness=4, steps_per_rollout=2), "mg-fa4-a2-spr2-fp8-kv8_tis_s1234"),
+    ],
+)
+def test_fp8_kv_cache(R, kw, name):
+    args = R.ScriptArgs(backend="megatron", rollout_precision="fp8", kv_cache_dtype="fp8_e4m3", **kw)
+    train_args, _, _ = R.build_train_args(args)
+    assert args.exp_name == name
+    assert _flag(train_args, "sglang-kv-cache-dtype") == "fp8_e4m3"
+    assert _flag(train_args, "sglang-attention-backend") == "fa3"
+
+
+def test_kv_cache_default_unchanged(R):
+    args = R.ScriptArgs(backend="megatron", rollout_precision="fp8", level="fully-async", staleness=4)
+    train_args, _, _ = R.build_train_args(args)
+    assert args.exp_name == "mg-fa4-a2-fp8_tis_s1234"
+    assert _flag(train_args, "sglang-kv-cache-dtype") is None
+
+
+def test_strict_rejects_fp8_kv(R):
+    with pytest.raises(AssertionError, match="BF16 KV cache"):
+        R.ScriptArgs(level="strict", kv_cache_dtype="fp8_e4m3")
