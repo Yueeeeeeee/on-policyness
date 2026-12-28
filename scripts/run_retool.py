@@ -437,6 +437,15 @@ def build_train_args(args: ScriptArgs) -> tuple[str, dict[str, str], str]:
     return train_args, env, train_script
 
 
+def _sglang_arg(parsed, name: str):
+    """An SGLang server arg as miles resolved it. AllConfig keeps them in parsed.sglang.base_args, not as
+    top-level sglang_* attributes; report rather than fail if that layout changes."""
+    try:
+        return parsed.sglang.base_args[name]
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        return f"<unreadable: {type(e).__name__}>"
+
+
 def _check_args(train_args: str, train_script: str, megatron_model_type: str | None = None) -> None:
     """What the Ray job does first, without Ray: parse and validate the full command.
 
@@ -481,7 +490,8 @@ def _check_args(train_args: str, train_script: str, megatron_model_type: str | N
         f"recompute_logprobs_via_prefill={parsed.recompute_logprobs_via_prefill} "
         f"retool_max_turns={retool.retool_max_turns} retool_max_tool_calls={retool.retool_max_tool_calls} "
         f"max_seq_len={parsed.max_seq_len} train_backend={parsed.train_backend} "
-        f"sglang_kv_cache_dtype={parsed.sglang_kv_cache_dtype} "
+        f"sglang_kv_cache_dtype={_sglang_arg(parsed, 'kv_cache_dtype')} "
+        f"sglang_attention_backend={_sglang_arg(parsed, 'attention_backend')} "
         f"hf_checkpoint={parsed.hf_checkpoint} save_hf={parsed.save_hf}"
     )
 
