@@ -3,6 +3,7 @@
 # (same prompt, sandbox and grader the MRPD paper numbers were produced with).
 #
 #   MRPD_ROOT=/work/MRPD bash scripts/eval_checkpoints.sh /work/runs/onpolicyness/sync_tis_s1234
+#   (every run at once: scripts/eval_all.sh)
 #
 # FSDP runs, for each finished checkpoint <run>/iter_XXXXXXX (meta.json present):
 #   1. convert it to HF with miles' tools/convert_fsdp_to_hf.py into <run>/iter_XXXXXXX/hf
@@ -10,7 +11,25 @@
 #   3. results -> <run>/eval/iter_XXXXXXX/hf/<dataset>/summary.json (already-evaluated steps are skipped)
 #   4. delete the HF copy unless KEEP_HF=1 (the FSDP checkpoint stays)
 # Megatron runs: the BF16 HF exports in <run>/hf/rollout_*, with the BF16 SFT config; same result layout,
-# labelled by optimizer steps (rollout id + 1) so both backends line up.
+# labelled iter_<rollout id + 1>, i.e. by rollout steps (= optimizer steps for k = 1; a -spr<k> run has
+# made k times as many optimizer steps), so runs line up on rollout/step.
+#
+# Every model is served the same way, whatever it was trained with: BF16 weights, BF16 KV cache, SGLang's
+# default attention backend. FP8 (and -kv8) arms are therefore evaluated as the BF16 policies they trained.
+#
+# Stopping and resuming. Stop with Ctrl-C (SIGINT to the whole foreground group, e.g. in tmux), or let a
+# reboot kill everything, then rerun the same command:
+#   - a step counts as done only when all six summary.json exist and none has a timeout rate above
+#     MAX_TIMEOUT_RATE (default 0.05), so a dataset whose server died under it is rerun;
+#   - MRPD's eval.py runs with --resume: prompts already in results.jsonl are kept, prompts that were
+#     in flight are rerun whole, timed-out samples are retried;
+#   - FSDP conversion goes to hf.tmp and is renamed to hf with a .complete marker only when it finished,
+#     so a half-written HF copy is never served;
+#   - it refuses to start while an SGLang server already answers on PORT or another eval.py runs (left
+#     over from an interrupted eval, e.g. after `kill <pid>` of this script alone: that orphans eval.py).
+# Do not evaluate the same run from two nodes at once.
+#
+# Optional: EVAL_STEPS="100 200 300" evaluates only those steps (empty: every checkpoint).
 #
 # Run it in a separate container on GPUs that no training run uses, so eval never enters any run's
 # wall-clock. Needs: the miles image, `pip install math-verify latex2sympy2_extended`, network access to
@@ -22,40 +41,85 @@ MRPD_ROOT=${MRPD_ROOT:?"set MRPD_ROOT to a checkout of github.com/Yueeeeeeee/MRP
 MILES_ROOT=${MILES_ROOT:-/root/miles}
 ORIGIN_HF_DIR=${ORIGIN_HF_DIR:-/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT}
 KEEP_HF=${KEEP_HF:-0}
+MAX_TIMEOUT_RATE=${MAX_TIMEOUT_RATE:-0.05}
+EVAL_STEPS=${EVAL_STEPS:-}
+export PORT=${PORT:-30000}   # MRPD's math.sh serves on this port
 # MRPD's eval sandbox inherits this environment. Without it, OpenBLAS reserves per-core buffers at
 # import and the child's 4 GB RLIMIT_AS turns every later allocation (any sympy call) into MemoryError
 # on many-core nodes. Same setting as the training sandbox (retool_miles/sandbox.py).
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export DATASETS=${DATASETS:-"aime24 aime25 amc23 minerva_math olympiadbench math500"}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 shopt -s nullglob
 
-# $1 = step label iter_XXXXXXX (optimizer steps done), $2 = an HF directory to serve.
+# Leftovers of an interrupted eval would make the new server fail on the port, or race the new eval.py
+# on the same results.jsonl.
+if curl -sf --noproxy '*' -m 5 "http://127.0.0.1:${PORT}/health" > /dev/null 2>&1; then
+    echo "Something already serves port ${PORT}, most likely the SGLang server of an interrupted eval." >&2
+    echo "Stop it first (pkill -f 'sglang.launch_server.*--port ${PORT}'), or set PORT." >&2
+    exit 1
+fi
+if command -v pgrep > /dev/null && pgrep -f "eval/math/eval.py" > /dev/null; then
+    echo "An eval.py is still running (pgrep -af eval/math/eval.py). Stop it first; two evals of one" >&2
+    echo "checkpoint would write the same results.jsonl." >&2
+    exit 1
+fi
+
+# $1 = step label iter_XXXXXXX. Done = every dataset has a summary.json with an acceptable timeout rate.
 # Results: <run>/eval/<label>/hf/<dataset>/summary.json; MRPD names the output after the served
 # directory's basename, which is "hf" for both layouts below.
 already_done() {
-    local out="${RUN_DIR}/eval/$1"
-    for ds in ${DATASETS}; do
-        [ -f "${out}/hf/${ds}/summary.json" ] || return 1
+    python3 - "${RUN_DIR}/eval/$1/hf" "${MAX_TIMEOUT_RATE}" ${DATASETS} <<'PYEOF'
+import json, sys
+out, cap, datasets = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+for ds in datasets:
+    try:
+        with open(f"{out}/{ds}/summary.json") as f:
+            summary = json.load(f)
+    except (OSError, ValueError):
+        sys.exit(1)
+    rate = (summary.get("timeout_stats") or {}).get("timeout_rate", 0.0)
+    if rate > cap:
+        print(f"  {ds}: timeout rate {rate:.1%} > {cap:.0%}, evaluating again (--resume retries only the timed-out samples)")
+        sys.exit(1)
+PYEOF
+}
+
+wanted() {
+    [ -z "${EVAL_STEPS}" ] && return 0
+    local step=$((10#${1#iter_}))
+    for s in ${EVAL_STEPS}; do
+        [ "${step}" -eq "${s}" ] && return 0
     done
-    return 0
+    return 1
+}
+
+run_math() {   # $1 = label, $2 = HF directory to serve
+    EVAL_OUTPUT_ROOT="${RUN_DIR}/eval/$1" RESUME=1 bash "${MRPD_ROOT}/scripts/eval/math.sh" "$2"
 }
 
 # FSDP runs: <run>/iter_XXXXXXX/{model,meta.json} -> convert to <run>/iter_XXXXXXX/hf, evaluate, clean up.
 for meta in "${RUN_DIR}"/iter_*/meta.json; do
     ckpt=$(dirname "${meta}")
     label=$(basename "${ckpt}")
+    wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
     echo "=== ${label} (fsdp)"
-    if [ ! -f "${ckpt}/hf/config.json" ]; then
+    if [ ! -f "${ckpt}/hf/.complete" ]; then
+        # HF's save_pretrained writes config.json before the weights, so a killed conversion leaves an
+        # hf/ that looks finished. Convert aside and publish it only when complete.
+        rm -rf "${ckpt}/hf" "${ckpt}/hf.tmp"
         python "${MILES_ROOT}/tools/convert_fsdp_to_hf.py" \
-            --input-dir "${ckpt}" --output-dir "${ckpt}/hf" --origin-hf-dir "${ORIGIN_HF_DIR}"
+            --input-dir "${ckpt}" --output-dir "${ckpt}/hf.tmp" --origin-hf-dir "${ORIGIN_HF_DIR}"
+        touch "${ckpt}/hf.tmp/.complete"
+        mv "${ckpt}/hf.tmp" "${ckpt}/hf"
     fi
-    EVAL_OUTPUT_ROOT="${RUN_DIR}/eval/${label}" bash "${MRPD_ROOT}/scripts/eval/math.sh" "${ckpt}/hf"
+    run_math "${label}" "${ckpt}/hf"
     if [ "${KEEP_HF}" != 1 ]; then rm -rf "${ckpt}/hf"; fi
 done
 
-# Megatron runs: --save-hf writes <run>/hf/rollout_RRRRRRR (rollout id R, i.e. R+1 optimizer steps).
+# Megatron runs: --save-hf writes <run>/hf/rollout_RRRRRRR (rollout id R) and then its .complete marker.
 # The export copies config.json from --hf-checkpoint, which for fp8 rollout is the FP8 copy: its
 # quantization_config would make SGLang read the BF16 weights as FP8. Every arm is evaluated as the
 # BF16 model it trained, so the BF16 SFT config replaces it.
@@ -63,9 +127,14 @@ for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     hf=$(dirname "${done_marker}")
     rid=$((10#$(basename "${hf}" | sed 's/^rollout_//')))
     label=$(printf "iter_%07d" $((rid + 1)))
+    wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
     echo "=== ${label} (megatron, ${hf})"
+    # The BF16 config is only right if the export really holds plain BF16 tensors (Megatron-Bridge's
+    # default export dtype). FP8 tensors or *_scale_inv companions under it would be served wrongly.
+    python3 "${HERE}/check_hf_export.py" "${hf}" "${ORIGIN_HF_DIR}"
     serve="${RUN_DIR}/eval_hf/${label}/hf"   # basename must be "hf" (see above)
+    rm -rf "${RUN_DIR}/eval_hf/${label}"
     mkdir -p "${serve}"
     ln -sf "${hf}"/*.safetensors "${serve}/"
     [ -f "${hf}/model.safetensors.index.json" ] && ln -sf "${hf}/model.safetensors.index.json" "${serve}/"
@@ -73,6 +142,6 @@ for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
         case "$(basename "$f")" in model.safetensors.index.json) continue;; esac
         cp "$f" "${serve}/"
     done
-    EVAL_OUTPUT_ROOT="${RUN_DIR}/eval/${label}" bash "${MRPD_ROOT}/scripts/eval/math.sh" "${serve}"
+    run_math "${label}" "${serve}"
     rm -rf "${RUN_DIR}/eval_hf/${label}"
 done

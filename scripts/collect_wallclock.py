@@ -16,11 +16,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 ITER_RE = re.compile(r"iter_(\d+)$")
+# eval_checkpoints.sh's DATASETS; a checkpoint counts only once all of them are scored
+EXPECTED_DATASETS = set(os.environ.get("DATASETS", "aime24 aime25 amc23 minerva_math olympiadbench math500").split())
 
 
 def _launch_times(run: Path) -> list[float]:
@@ -37,7 +40,8 @@ def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
     """(optimizer steps done, save timestamp, label) of every finished checkpoint.
 
     FSDP: miles writes iter_N/meta.json last, with the wall-clock time of the save (N = steps done).
-    Megatron: --save-hf writes hf/rollout_R and then its .complete marker (R + 1 steps done).
+    Megatron: --save-hf writes hf/rollout_R and then its .complete marker (R + 1 rollout steps done,
+    = optimizer steps for k = 1; a -spr<k> run has made k times as many optimizer steps).
     The label is <run>/iter_<steps>, the name eval_checkpoints.sh files results under for both.
     """
     out = []
@@ -83,6 +87,13 @@ def _scores(iter_dir: Path, run: Path) -> tuple[dict[str, float], float]:
     return scores, worst_timeout
 
 
+def _timeout_rates(iter_dir: Path, run: Path) -> dict[str, float]:
+    rates = {}
+    for summary in (run / "eval" / iter_dir.name).glob("*/*/summary.json"):
+        rates[summary.parent.name] = json.loads(summary.read_text()).get("timeout_stats", {}).get("timeout_rate", 0.0)
+    return rates
+
+
 def _exp_meta(run: Path) -> dict:
     meta = run / "run_meta.json"
     return json.loads(meta.read_text())["script_args"] if meta.exists() else {}
@@ -93,6 +104,7 @@ def main() -> None:
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--plot", type=Path)
+    parser.add_argument("--json", type=Path, help="all rows (every column plus per-dataset timeout rates) as a JSON list")
     args = parser.parse_args()
 
     rows = []
@@ -113,6 +125,10 @@ def main() -> None:
             scores, timeout_rate = _scores(iter_dir, run)
             if not scores:
                 continue
+            if set(scores) != EXPECTED_DATASETS:
+                # an interrupted eval: a mean over fewer sets is not comparable with the six-set mean
+                print(f"[skip] {run.name} {iter_dir.name}: only {sorted(scores)} evaluated", file=sys.stderr)
+                continue
             if timeout_rate > 0.01:
                 print(f"[warn] {run.name} {iter_dir.name}: eval timeout rate {timeout_rate:.1%}", file=sys.stderr)
             datasets |= scores.keys()
@@ -124,17 +140,22 @@ def main() -> None:
                     "correction": meta.get("correction", ""),
                     "backend": meta.get("backend", "fsdp"),
                     "rollout_precision": meta.get("rollout_precision", "bf16"),
+                    "kv_cache_dtype": meta.get("kv_cache_dtype", "auto"),
+                    "steps_per_rollout": meta.get("steps_per_rollout", 1),
+                    "actor_gpus": meta.get("actor_gpus", "") if meta.get("level") != "strict" else "",
                     "step": step,
                     "hours": round(wall.get(step, float("nan")) / 3600, 4),
                     **scores,
                     "mean": sum(scores.values()) / len(scores),
                     "max_timeout_rate": timeout_rate,
+                    "_iter_dir": str(iter_dir),
+                    "_run_dir": str(run),
                 }
             )
 
     if not rows:
         sys.exit("no evaluated checkpoints found")
-    columns = ["run", "level", "staleness", "correction", "backend", "rollout_precision", "step", "hours", *sorted(datasets), "mean", "max_timeout_rate"]
+    columns = ["run", "level", "staleness", "correction", "backend", "rollout_precision", "kv_cache_dtype", "steps_per_rollout", "actor_gpus", "step", "hours", *sorted(datasets), "mean", "max_timeout_rate"]
     rows.sort(key=lambda r: (r["run"], r["step"]))
 
     width = max(len(r["run"]) for r in rows)
@@ -142,6 +163,11 @@ def main() -> None:
     for r in rows:
         print(f"{r['run']:<{width}}  {r['step']:>5}  {r['hours']:>6.2f}  {r['mean']:>6.3f}")
 
+    if args.json:
+        for r in rows:
+            iter_dir = Path(r.pop("_iter_dir"))
+            r["timeout_rate"] = _timeout_rates(iter_dir, Path(r.pop("_run_dir")))
+        args.json.write_text(json.dumps(rows, indent=1) + "\n")
     if args.csv:
         with args.csv.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
@@ -156,7 +182,7 @@ def main() -> None:
             axes[0].plot([p["hours"] for p in pts], [p["mean"] for p in pts], marker="o", label=run)
             axes[1].plot([p["step"] for p in pts], [p["mean"] for p in pts], marker="o", label=run)
         axes[0].set_xlabel("wall-clock (h, 8x H100)")
-        axes[1].set_xlabel("optimizer step")
+        axes[1].set_xlabel("rollout step")
         axes[0].set_ylabel("mean accuracy, 6 math sets")
         axes[1].legend(fontsize=8)
         fig.tight_layout()

@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 59 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 70 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -199,13 +199,40 @@ FP8 needs no manual step. The launcher patches the image's SGLang before every F
 
 ### 7. Evaluation (separate container, GPUs no training run uses)
 
+`/work` is per node, so evaluate on each node the runs that node trained, once its GPUs are free (eval
+uses all 8).
+
 ```bash
 pip install math-verify latex2sympy2_extended
-for run in /work/runs/onpolicyness/*/; do MRPD_ROOT=/work/MRPD bash /work/on-policyness/scripts/eval_checkpoints.sh "$run"; done
-python /work/on-policyness/scripts/collect_wallclock.py /work/runs/onpolicyness/* --csv results.csv --plot results.png
+cd /work/on-policyness && git pull
+tmux new -s eval
+MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh                        # every run in /work/runs/onpolicyness
+EVAL_STEPS="100 200 300" MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh  # cheaper first pass: only these steps
+MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh /work/runs/onpolicyness/mg-*kv8*   # only some runs
 ```
 
-- Already-evaluated steps are skipped, so you can rerun the loop while training continues.
+- **Results.** One `summary.json` per checkpoint and set, `<run>/eval/iter_<step>/hf/<set>/summary.json`
+  (per-sample traces in `results.jsonl` beside it).
+- **All metrics in one file.** At the end, `eval_all.sh` collects every run into
+  `/work/runs/onpolicyness/eval_results.{json,csv,png}`. Each row has:
+  - run, level, staleness, backend, precision, kv_cache_dtype, steps_per_rollout;
+  - step, hours, per-set accuracy, the six-set mean, per-set timeout rates.
+- **Rebuilding the table without evaluating:**
+  `python scripts/collect_wallclock.py /work/runs/onpolicyness/*/ --json r.json --csv r.csv`.
+- **Partly evaluated steps** (fewer than six sets) are left out of the table.
+- **Per-run logs** are in `/work/runs/onpolicyness/_eval_logs/<run>.log`.
+- **Stopping and continuing.** Ctrl-C in the tmux window (or a reboot), then rerun the same command.
+  - Finished steps are skipped.
+  - In an interrupted step, MRPD's `--resume` keeps the finished prompts and reruns the ones that were
+    in flight.
+  - A set whose summary has a timeout rate above `MAX_TIMEOUT_RATE` (default 0.05) is evaluated again.
+    This happens, for example, when the server died under it.
+  - An FSDP conversion that was killed is redone, never served half-written.
+  - Do not stop it with `kill <pid>` of the script alone: that leaves `eval.py` running. The next start
+    refuses to run while an SGLang server answers on port 30000 or an `eval.py` is alive, and says what
+    to stop.
+- **Running while training continues.** Only finished checkpoints are evaluated; the rest are picked up
+  on the next rerun.
 - HF copies are deleted afterwards unless `KEEP_HF=1`.
 - For the SFT baseline (expect ≈ 47.3 six-set mean), run:
   `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.
@@ -358,8 +385,18 @@ turns):
   - That check is bitwise, so it reports `check tensor equality failed` even when the sync is correct.
   - To repeat it, run with `--num-rollout 1 --exp-name wcheck-fp8 --extra-args "--check-weight-update-equal"`
     and expect only `num_exceed=0` in the log.
-- **Eval.** Megatron saves BF16 HF exports, and `eval_checkpoints.sh` serves them with the BF16 config,
-  so FP8 arms are evaluated as the BF16 models they trained.
+- **Eval.** Every arm is evaluated the same way: BF16 weights, BF16 KV cache, SGLang's default
+  attention backend. FP8 and `-kv8` arms are therefore scored as the BF16 policies they trained, and
+  the comparison does not mix in quantization error at test time.
+  - Megatron's `--save-hf` export goes through a Megatron-Bridge built from the FP8 copy. The bridge's
+    export dtype defaults to BF16 and the trainer's weights are BF16, but `config.json` is copied from
+    the FP8 copy, so `eval_checkpoints.sh` replaces it with the BF16 SFT config.
+  - Before serving, `scripts/check_hf_export.py` reads the safetensors headers and refuses the export
+    if any of these holds:
+    - it has FP8 tensors or `*_scale_inv` / `*.weight_scale` tensors;
+    - its tensor names differ from the SFT model's;
+    - its shapes differ from the SFT model's.
+    Under the BF16 config, such an export would be misread without any error.
 
 ### Design: MRPD's ReTool protocol on miles' token machinery
 
@@ -400,6 +437,7 @@ held equal across levels:
 ```
 retool_miles/   protocol.py (MRPD protocol), sandbox.py, generate_retool.py, reward.py, metrics.py
 scripts/        run_retool.py (launcher), prepare_megatron.py, patch_sglang_fp8.py (auto-applied),
-                eval_checkpoints.sh, collect_wallclock.py
-tests/          38 CPU tests: protocol, sandbox, metrics, SGLang patch, multi-turn generate vs a fake SGLang
+                eval_all.sh, eval_checkpoints.sh, check_hf_export.py, collect_wallclock.py
+tests/          CPU tests: protocol, sandbox, metrics, SGLang patch, multi-turn generate vs a fake SGLang,
+                launcher args, eval scripts (interrupt/resume with a fake MRPD)
 ```
