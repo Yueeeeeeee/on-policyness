@@ -45,7 +45,24 @@ os.makedirs(a.output_dir)
 open(os.path.join(a.output_dir, "config.json"), "w").write("{}")  # HF writes config.json first
 if os.environ.get("FAKE_CONVERT_DIE"):
     sys.exit(1)  # killed before the weights
-open(os.path.join(a.output_dir, "model.safetensors"), "w").write("weights")
+import shutil
+shutil.copy(os.path.join(a.origin_hf_dir, "model.safetensors"), os.path.join(a.output_dir, "model.safetensors"))
+"""
+
+
+FAKE_TD_CONVERTER = r"""import argparse, json, os, shutil, sys
+p = argparse.ArgumentParser()
+p.add_argument("--input-dir"); p.add_argument("--output-dir"); p.add_argument("--origin-hf-dir"); p.add_argument("--vocab-size")
+a = p.parse_args()
+assert os.path.exists(os.path.join(a.input_dir, "common.pt")), "not a torch_dist checkpoint"
+if os.path.exists(a.output_dir):
+    sys.exit("output dir exists")
+os.makedirs(a.output_dir)
+shutil.copy(os.path.join(a.input_dir, "weights.safetensors"), os.path.join(a.output_dir, "model.safetensors"))
+for f in os.listdir(a.origin_hf_dir):
+    if f.endswith(".json") or f == "merges.txt":
+        shutil.copy(os.path.join(a.origin_hf_dir, f), a.output_dir)
+open(os.environ["FAKE_LOG"] + ".td", "a").write(f"{a.input_dir} vocab={a.vocab_size}\n")
 """
 
 
@@ -73,9 +90,10 @@ def env(tmp_path):
     miles = tmp_path / "miles" / "tools"
     miles.mkdir(parents=True)
     (miles / "convert_fsdp_to_hf.py").write_text(FAKE_CONVERTER)
+    (miles / "convert_torch_dist_to_hf.py").write_text(FAKE_TD_CONVERTER)
     origin = tmp_path / "sft"
     origin.mkdir()
-    (origin / "config.json").write_text('{"torch_dtype": "bfloat16"}')
+    (origin / "config.json").write_text('{"torch_dtype": "bfloat16", "vocab_size": 151936}')
     (origin / "merges.txt").write_text("")
     _safetensors(origin / "model.safetensors", BF16_MODEL)
     e = dict(os.environ)
@@ -154,8 +172,24 @@ def test_eval_steps_filter(env):
     assert _served(tmp) == [f"{run}/iter_0000040/hf RESUME=1"]
 
 
-def _megatron_run(tmp: Path, tensors: dict, rid: int = 299) -> Path:
-    run = tmp / "runs" / "mg-fa4-a2-fp8-kv8_tis_s1234"
+FP8_EXPORT = {  # what Megatron-Bridge built from the FP8 copy writes for an FP8-rollout run
+    "model.embed_tokens.weight": ("BF16", [8, 4]),
+    "model.layers.0.mlp.down_proj.weight": ("F8_E4M3", [4, 4]),
+    "model.layers.0.mlp.down_proj.weight_scale_inv": ("F32", [1, 1]),
+}
+
+
+def _torch_dist(run: Path, optimizer_steps: int, tensors: dict = BF16_MODEL) -> Path:
+    td = run / f"iter_{optimizer_steps:07d}"
+    td.mkdir(parents=True)
+    (td / "common.pt").write_text("")
+    (td / "meta.json").write_text("{}")  # must not be taken for an FSDP checkpoint
+    _safetensors(td / "weights.safetensors", tensors)
+    return td
+
+
+def _megatron_run(tmp: Path, tensors: dict, rid: int = 299, name: str = "mg-fa4-a2-fp8-kv8_tis_s1234") -> Path:
+    run = tmp / "runs" / name
     hf = run / "hf" / f"rollout_{rid:07d}"
     hf.mkdir(parents=True)
     _safetensors(hf / "model.safetensors", tensors)
@@ -252,3 +286,51 @@ def test_concurrency_defaults_and_override(env):
     assert (tmp / "served.log.env").read_text().split() == ["MAX_CONCURRENT=384", "TOOL_SANDBOX_CONCURRENCY=384"]
     assert _run(run, e, EVAL_STEPS="40", MAX_CONCURRENT="128").returncode == 0
     assert (tmp / "served.log.env").read_text().split() == ["MAX_CONCURRENT=128", "TOOL_SANDBOX_CONCURRENCY=128"]
+
+
+def _td_log(tmp: Path) -> list[str]:
+    log = tmp / "served.log.td"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_megatron_fp8_run_evaluates_the_torch_dist_bf16_weights(env):
+    tmp, e = env
+    run = _megatron_run(tmp, FP8_EXPORT)
+    td = _torch_dist(run, 300)
+    r = _run(run, e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _td_log(tmp) == [f"{td} vocab=151936"]
+    assert _served(tmp) == [f"{run}/eval_hf/iter_0000300/hf RESUME=1"]  # once: not also as FSDP
+    assert "ok: plain BF16 export" in r.stdout
+    assert (run / "eval" / "iter_0000300" / "hf" / "math500" / "summary.json").exists()
+    assert not (run / "eval_hf").exists() or not any((run / "eval_hf").iterdir())
+
+
+def test_megatron_spr_uses_k_times_the_optimizer_step(env):
+    tmp, e = env
+    run = _megatron_run(tmp, FP8_EXPORT, rid=149, name="mg-fa4-a2-spr2-fp8_tis_s1234")
+    (run / "run_meta.json").write_text(json.dumps({"script_args": {"steps_per_rollout": 2}, "launches": []}))
+    td = _torch_dist(run, 300)  # rollout 150 x k=2 optimizer steps
+    r = _run(run, e)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _td_log(tmp) == [f"{td} vocab=151936"]
+    assert (run / "eval" / "iter_0000150" / "hf" / "aime24" / "summary.json").exists()
+
+
+def test_megatron_fp8_export_without_torch_dist_fails_clearly(env):
+    tmp, e = env
+    run = _megatron_run(tmp, FP8_EXPORT)
+    r = _run(run, e)
+    assert r.returncode != 0 and _served(tmp) == []
+    assert "no torch_dist checkpoint" in r.stderr
+
+
+def test_killed_torch_dist_conversion_is_redone(env):
+    tmp, e = env
+    run = _megatron_run(tmp, FP8_EXPORT)
+    _torch_dist(run, 300)
+    half = run / "eval_hf" / "iter_0000300" / "hf.tmp"
+    half.mkdir(parents=True)
+    (half / "config.json").write_text("{}")
+    assert _run(run, e).returncode == 0
+    assert _served(tmp) == [f"{run}/eval_hf/iter_0000300/hf RESUME=1"]

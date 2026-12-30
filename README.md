@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 71 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 75 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -395,15 +395,24 @@ turns):
 - **Eval.** Every arm is evaluated the same way: BF16 weights, BF16 KV cache, SGLang's default
   attention backend. FP8 and `-kv8` arms are therefore scored as the BF16 policies they trained, and
   the comparison does not mix in quantization error at test time.
-  - Megatron's `--save-hf` export goes through a Megatron-Bridge built from the FP8 copy. The bridge's
-    export dtype defaults to BF16 and the trainer's weights are BF16, but `config.json` is copied from
-    the FP8 copy, so `eval_checkpoints.sh` replaces it with the BF16 SFT config.
-  - Before serving, `scripts/check_hf_export.py` reads the safetensors headers and refuses the export
-    if any of these holds:
-    - it has FP8 tensors or `*_scale_inv` / `*.weight_scale` tensors;
-    - its tensor names differ from the SFT model's;
-    - its shapes differ from the SFT model's.
-    Under the BF16 config, such an export would be misread without any error.
+  - **Megatron's `--save-hf` export cannot be used for FP8-rollout runs.** It goes through a
+    Megatron-Bridge built from the FP8 copy, so it writes block-wise FP8 weights with `*_scale_inv` and
+    the FP8 config. For example, `mg-fa2-a2-fp8` step 300 has 252 `F8_E4M3` linear weights, 252 scales,
+    and 146 BF16 tensors.
+  - **`eval_checkpoints.sh` therefore converts the torch_dist checkpoint of the same step instead.** For
+    `-spr<k>` runs that checkpoint is `<run>/iter_<rollout step × k>`. It holds the trainer's BF16
+    weights. The conversion uses miles' `convert_torch_dist_to_hf.py` with the BF16 SFT config and the
+    SFT vocab size, which drops Megatron's vocab padding.
+  - **The export is served only when a step has no torch_dist checkpoint, and only if it is plain BF16**
+    (BF16-rollout runs). The BF16 SFT config then replaces the copied one.
+  - **`scripts/check_hf_export.py` checks every HF copy before it is served.** It reads the safetensors
+    headers and refuses any of these:
+    - FP8 tensors;
+    - `*_scale_inv` or `*.weight_scale` tensors;
+    - tensor names that differ from the SFT model's;
+    - shapes that differ from the SFT model's.
+
+    Under the BF16 config, such a copy would be misread without any error.
 
 ### Design: MRPD's ReTool protocol on miles' token machinery
 

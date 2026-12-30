@@ -10,8 +10,8 @@
 #   2. serve it with SGLang and run MRPD's scripts/eval/math.sh on the six math sets
 #   3. results -> <run>/eval/iter_XXXXXXX/hf/<dataset>/summary.json (already-evaluated steps are skipped)
 #   4. delete the HF copy unless KEEP_HF=1 (the FSDP checkpoint stays)
-# Megatron runs: the BF16 HF exports in <run>/hf/rollout_*, with the BF16 SFT config; same result layout,
-# labelled iter_<rollout id + 1>, i.e. by rollout steps (= optimizer steps for k = 1; a -spr<k> run has
+# Megatron runs: the torch_dist checkpoint of each exported step, converted to BF16 HF (see below); same
+# result layout, labelled iter_<rollout id + 1>, i.e. by rollout steps (= optimizer steps for k = 1; a -spr<k> run has
 # made k times as many optimizer steps), so runs line up on rollout/step.
 #
 # Every model is served the same way, whatever it was trained with: BF16 weights, BF16 KV cache, SGLang's
@@ -23,7 +23,7 @@
 #     MAX_TIMEOUT_RATE (default 0.05), so a dataset whose server died under it is rerun;
 #   - MRPD's eval.py runs with --resume: prompts already in results.jsonl are kept, prompts that were
 #     in flight are rerun whole, timed-out samples are retried;
-#   - FSDP conversion goes to hf.tmp and is renamed to hf with a .complete marker only when it finished,
+#   - conversions go to hf.tmp and are renamed to hf with a .complete marker only when they finished,
 #     so a half-written HF copy is never served;
 #   - it refuses to start while an SGLang server already answers on PORT or another eval.py runs (left
 #     over from an interrupted eval, e.g. after `kill <pid>` of this script alone: that orphans eval.py).
@@ -111,6 +111,7 @@ run_math() {   # $1 = label, $2 = HF directory to serve
 # FSDP runs: <run>/iter_XXXXXXX/{model,meta.json} -> convert to <run>/iter_XXXXXXX/hf, evaluate, clean up.
 for meta in "${RUN_DIR}"/iter_*/meta.json; do
     ckpt=$(dirname "${meta}")
+    [ -f "${ckpt}/common.pt" ] && continue   # a Megatron torch_dist checkpoint, handled below
     label=$(basename "${ckpt}")
     wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
@@ -124,33 +125,59 @@ for meta in "${RUN_DIR}"/iter_*/meta.json; do
         touch "${ckpt}/hf.tmp/.complete"
         mv "${ckpt}/hf.tmp" "${ckpt}/hf"
     fi
+    python3 "${HERE}/check_hf_export.py" "${ckpt}/hf" "${ORIGIN_HF_DIR}"
     run_math "${label}" "${ckpt}/hf"
     if [ "${KEEP_HF}" != 1 ]; then rm -rf "${ckpt}/hf"; fi
 done
 
-# Megatron runs: --save-hf writes <run>/hf/rollout_RRRRRRR (rollout id R) and then its .complete marker.
-# The export copies config.json from --hf-checkpoint, which for fp8 rollout is the FP8 copy: its
-# quantization_config would make SGLang read the BF16 weights as FP8. Every arm is evaluated as the
-# BF16 model it trained, so the BF16 SFT config replaces it.
+# Megatron runs. Steps come from the --save-hf exports <run>/hf/rollout_RRRRRRR/.complete (rollout id R,
+# labelled iter_<R + 1>). The weights come from the torch_dist checkpoint saved at the same step,
+# <run>/iter_<(R + 1) * k> (Megatron counts optimizer steps; k = --steps-per-rollout): the trainer's BF16
+# weights, converted with miles' convert_torch_dist_to_hf.py under the BF16 SFT config, so every arm is
+# evaluated as the BF16 policy it trained.
+# The --save-hf export itself is not usable for FP8-rollout runs: Megatron-Bridge is built from the FP8
+# copy there and writes block-wise FP8 weights with *_scale_inv (and the FP8 config). Only when a step has
+# no torch_dist checkpoint is the export served, and only if check_hf_export.py finds it plain BF16 (a
+# BF16-rollout run), with the BF16 SFT config.
+SPR=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["script_args"].get("steps_per_rollout", 1))' \
+    "${RUN_DIR}/run_meta.json" 2> /dev/null || echo 1)
+VOCAB=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["vocab_size"])' "${ORIGIN_HF_DIR}/config.json")
 for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     hf=$(dirname "${done_marker}")
     rid=$((10#$(basename "${hf}" | sed 's/^rollout_//')))
     label=$(printf "iter_%07d" $((rid + 1)))
     wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
-    echo "=== ${label} (megatron, ${hf})"
-    # The BF16 config is only right if the export really holds plain BF16 tensors (Megatron-Bridge's
-    # default export dtype). FP8 tensors or *_scale_inv companions under it would be served wrongly.
-    python3 "${HERE}/check_hf_export.py" "${hf}" "${ORIGIN_HF_DIR}"
-    serve="${RUN_DIR}/eval_hf/${label}/hf"   # basename must be "hf" (see above)
-    rm -rf "${RUN_DIR}/eval_hf/${label}"
-    mkdir -p "${serve}"
-    ln -sf "${hf}"/*.safetensors "${serve}/"
-    [ -f "${hf}/model.safetensors.index.json" ] && ln -sf "${hf}/model.safetensors.index.json" "${serve}/"
-    for f in "${ORIGIN_HF_DIR}"/*.json "${ORIGIN_HF_DIR}"/merges.txt; do
-        case "$(basename "$f")" in model.safetensors.index.json) continue;; esac
-        cp "$f" "${serve}/"
-    done
+    torch_dist=$(printf "%s/iter_%07d" "${RUN_DIR}" $(((rid + 1) * SPR)))
+    serve="${RUN_DIR}/eval_hf/${label}/hf"   # basename must be "hf" (MRPD names the results after it)
+    if [ -f "${torch_dist}/common.pt" ]; then
+        echo "=== ${label} (megatron, ${torch_dist})"
+        if [ ! -f "${serve}/.complete" ]; then
+            rm -rf "${RUN_DIR}/eval_hf/${label}"
+            mkdir -p "${RUN_DIR}/eval_hf/${label}"
+            # --vocab-size drops Megatron's vocab padding (151936 -> padded to a multiple of 128 x TP)
+            python "${MILES_ROOT}/tools/convert_torch_dist_to_hf.py" --input-dir "${torch_dist}" \
+                --output-dir "${serve}.tmp" --origin-hf-dir "${ORIGIN_HF_DIR}" --vocab-size "${VOCAB}"
+            touch "${serve}.tmp/.complete"
+            mv "${serve}.tmp" "${serve}"
+        fi
+        python3 "${HERE}/check_hf_export.py" "${serve}" "${ORIGIN_HF_DIR}"
+    else
+        echo "=== ${label} (megatron, no ${torch_dist}; trying the HF export ${hf})"
+        if ! python3 "${HERE}/check_hf_export.py" "${hf}" "${ORIGIN_HF_DIR}"; then
+            echo "${label}: no torch_dist checkpoint at ${torch_dist}, and the HF export is not plain BF16" >&2
+            echo "(FP8-rollout runs export FP8). Cannot evaluate this step as the BF16 policy." >&2
+            exit 1
+        fi
+        rm -rf "${RUN_DIR}/eval_hf/${label}"
+        mkdir -p "${serve}"
+        ln -sf "${hf}"/*.safetensors "${serve}/"
+        [ -f "${hf}/model.safetensors.index.json" ] && ln -sf "${hf}/model.safetensors.index.json" "${serve}/"
+        for f in "${ORIGIN_HF_DIR}"/*.json "${ORIGIN_HF_DIR}"/merges.txt; do
+            case "$(basename "$f")" in model.safetensors.index.json) continue;; esac
+            cp "$f" "${serve}/"
+        done
+    fi
     run_math "${label}" "${serve}"
-    rm -rf "${RUN_DIR}/eval_hf/${label}"
+    if [ "${KEEP_HF}" != 1 ]; then rm -rf "${RUN_DIR}/eval_hf/${label}"; fi
 done
