@@ -132,15 +132,13 @@ done
 
 # Megatron runs. Steps come from the --save-hf exports <run>/hf/rollout_RRRRRRR/.complete (rollout id R,
 # labelled iter_<R + 1>). The weights come from the torch_dist checkpoint saved at the same step,
-# <run>/iter_<(R + 1) * k> (Megatron counts optimizer steps; k = --steps-per-rollout): the trainer's BF16
-# weights, converted with miles' convert_torch_dist_to_hf.py under the BF16 SFT config, so every arm is
+# <run>/iter_<R> (miles names Megatron checkpoints by rollout id, whatever --steps-per-rollout is; e.g.
+# iter_0000299 is step 300, while FSDP names the same step iter_0000300): the trainer's BF16 weights, converted with miles' convert_torch_dist_to_hf.py under the BF16 SFT config, so every arm is
 # evaluated as the BF16 policy it trained.
 # The --save-hf export itself is not usable for FP8-rollout runs: Megatron-Bridge is built from the FP8
 # copy there and writes block-wise FP8 weights with *_scale_inv (and the FP8 config). Only when a step has
 # no torch_dist checkpoint is the export served, and only if check_hf_export.py finds it plain BF16 (a
 # BF16-rollout run), with the BF16 SFT config.
-SPR=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["script_args"].get("steps_per_rollout", 1))' \
-    "${RUN_DIR}/run_meta.json" 2> /dev/null || echo 1)
 VOCAB=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["vocab_size"])' "${ORIGIN_HF_DIR}/config.json")
 for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     hf=$(dirname "${done_marker}")
@@ -148,7 +146,7 @@ for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     label=$(printf "iter_%07d" $((rid + 1)))
     wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
-    torch_dist=$(printf "%s/iter_%07d" "${RUN_DIR}" $(((rid + 1) * SPR)))
+    torch_dist=$(printf "%s/iter_%07d" "${RUN_DIR}" "${rid}")
     serve="${RUN_DIR}/eval_hf/${label}/hf"   # basename must be "hf" (MRPD names the results after it)
     if [ -f "${torch_dist}/common.pt" ]; then
         echo "=== ${label} (megatron, ${torch_dist})"

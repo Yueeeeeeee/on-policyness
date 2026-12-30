@@ -399,9 +399,9 @@ turns):
     Megatron-Bridge built from the FP8 copy, so it writes block-wise FP8 weights with `*_scale_inv` and
     the FP8 config. For example, `mg-fa2-a2-fp8` step 300 has 252 `F8_E4M3` linear weights, 252 scales,
     and 146 BF16 tensors.
-  - **`eval_checkpoints.sh` therefore converts the torch_dist checkpoint of the same step instead.** For
-    `-spr<k>` runs that checkpoint is `<run>/iter_<rollout step × k>`. It holds the trainer's BF16
-    weights. The conversion uses miles' `convert_torch_dist_to_hf.py` with the BF16 SFT config and the
+  - **`eval_checkpoints.sh` therefore converts the torch_dist checkpoint of the same step instead.** miles names Megatron
+    checkpoints by rollout id, so step 300 is `<run>/iter_0000299`, whatever `--steps-per-rollout` is
+    (FSDP names the same step `iter_0000300`). It holds the trainer's BF16 weights. The conversion uses miles' `convert_torch_dist_to_hf.py` with the BF16 SFT config and the
     SFT vocab size, which drops Megatron's vocab padding.
   - **The export is served only when a step has no torch_dist checkpoint, and only if it is plain BF16**
     (BF16-rollout runs). The BF16 SFT config then replaces the copied one.

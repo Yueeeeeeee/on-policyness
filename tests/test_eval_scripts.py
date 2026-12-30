@@ -179,8 +179,8 @@ FP8_EXPORT = {  # what Megatron-Bridge built from the FP8 copy writes for an FP8
 }
 
 
-def _torch_dist(run: Path, optimizer_steps: int, tensors: dict = BF16_MODEL) -> Path:
-    td = run / f"iter_{optimizer_steps:07d}"
+def _torch_dist(run: Path, rollout_id: int, tensors: dict = BF16_MODEL) -> Path:
+    td = run / f"iter_{rollout_id:07d}"  # miles names Megatron checkpoints by rollout id
     td.mkdir(parents=True)
     (td / "common.pt").write_text("")
     (td / "meta.json").write_text("{}")  # must not be taken for an FSDP checkpoint
@@ -296,7 +296,7 @@ def _td_log(tmp: Path) -> list[str]:
 def test_megatron_fp8_run_evaluates_the_torch_dist_bf16_weights(env):
     tmp, e = env
     run = _megatron_run(tmp, FP8_EXPORT)
-    td = _torch_dist(run, 300)
+    td = _torch_dist(run, 299)  # step 300
     r = _run(run, e)
     assert r.returncode == 0, r.stdout + r.stderr
     assert _td_log(tmp) == [f"{td} vocab=151936"]
@@ -306,11 +306,11 @@ def test_megatron_fp8_run_evaluates_the_torch_dist_bf16_weights(env):
     assert not (run / "eval_hf").exists() or not any((run / "eval_hf").iterdir())
 
 
-def test_megatron_spr_uses_k_times_the_optimizer_step(env):
+def test_megatron_spr_checkpoint_is_still_named_by_rollout_id(env):
     tmp, e = env
     run = _megatron_run(tmp, FP8_EXPORT, rid=149, name="mg-fa4-a2-spr2-fp8_tis_s1234")
     (run / "run_meta.json").write_text(json.dumps({"script_args": {"steps_per_rollout": 2}, "launches": []}))
-    td = _torch_dist(run, 300)  # rollout 150 x k=2 optimizer steps
+    td = _torch_dist(run, 149)  # step 150 (300 optimizer steps at k=2), named by rollout id
     r = _run(run, e)
     assert r.returncode == 0, r.stdout + r.stderr
     assert _td_log(tmp) == [f"{td} vocab=151936"]
@@ -328,7 +328,7 @@ def test_megatron_fp8_export_without_torch_dist_fails_clearly(env):
 def test_killed_torch_dist_conversion_is_redone(env):
     tmp, e = env
     run = _megatron_run(tmp, FP8_EXPORT)
-    _torch_dist(run, 300)
+    _torch_dist(run, 299)
     half = run / "eval_hf" / "iter_0000300" / "hf.tmp"
     half.mkdir(parents=True)
     (half / "config.json").write_text("{}")
