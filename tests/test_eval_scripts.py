@@ -27,6 +27,7 @@ set -euo pipefail
 served="$1"
 [ -f "${served}/config.json" ] || { echo "fake math.sh: no config.json in ${served}" >&2; exit 1; }
 echo "${served} RESUME=${RESUME:-}" >> "${FAKE_LOG}"
+echo "MAX_CONCURRENT=${MAX_CONCURRENT:-} TOOL_SANDBOX_CONCURRENCY=${TOOL_SANDBOX_CONCURRENCY:-}" > "${FAKE_LOG}.env"
 for ds in ${DATASETS}; do
     out="${EVAL_OUTPUT_ROOT}/$(basename "${served}")/${ds}"
     mkdir -p "${out}"
@@ -242,3 +243,12 @@ def test_eval_all_one_command(env):
     n = len(_served(tmp))
     assert subprocess.run(["bash", str(REPO / "scripts" / "eval_all.sh"), str(tmp / "runs")], env=e).returncode == 0
     assert len(_served(tmp)) == n
+
+
+def test_concurrency_defaults_and_override(env):
+    tmp, e = env
+    run = _fsdp_run(tmp, steps=(20, 40))
+    assert _run(run, e, EVAL_STEPS="20").returncode == 0
+    assert (tmp / "served.log.env").read_text().split() == ["MAX_CONCURRENT=384", "TOOL_SANDBOX_CONCURRENCY=384"]
+    assert _run(run, e, EVAL_STEPS="40", MAX_CONCURRENT="128").returncode == 0
+    assert (tmp / "served.log.env").read_text().split() == ["MAX_CONCURRENT=128", "TOOL_SANDBOX_CONCURRENCY=128"]

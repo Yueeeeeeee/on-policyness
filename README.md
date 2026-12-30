@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 70 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 71 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -233,6 +233,13 @@ MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh /work/runs/onpolicyness/mg-*kv8*  
     to stop.
 - **Running while training continues.** Only finished checkpoints are evaluated; the rest are picked up
   on the next rerun.
+- **Throughput.** SGLang runs as TP 1 × DP 8. `eval_checkpoints.sh` raises MRPD's `MAX_CONCURRENT`
+  from 128 to 384 samples in flight, i.e. 48 per GPU, which uses about 250k of the ~350k KV tokens per
+  GPU. `TOOL_SANDBOX_CONCURRENCY` is raised to match.
+  - Both can be overridden by environment variable.
+  - `MAX_RUNNING_REQUESTS` (128) is per GPU and does not bind.
+  - Concurrency only changes speed, not what is scored. A sample's 1200 s timeout starts when it gets a
+    slot.
 - HF copies are deleted afterwards unless `KEEP_HF=1`.
 - For the SFT baseline (expect ≈ 47.3 six-set mean), run:
   `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 EVAL_OUTPUT_ROOT=/work/runs/sft_eval bash /work/MRPD/scripts/eval/math.sh /work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT`.

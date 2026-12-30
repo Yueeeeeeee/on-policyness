@@ -44,6 +44,15 @@ KEEP_HF=${KEEP_HF:-0}
 MAX_TIMEOUT_RATE=${MAX_TIMEOUT_RATE:-0.05}
 EVAL_STEPS=${EVAL_STEPS:-}
 export PORT=${PORT:-30000}   # MRPD's math.sh serves on this port
+# Throughput: MRPD's math.sh serves TP 1 x DP 8 (a 4B model fits one GPU; TP would only add all-reduces).
+# Its eval.py keeps MAX_CONCURRENT samples in flight in total (MRPD default 128 = 16 per GPU, which leaves
+# decode latency-bound). 384 = 48 per GPU: at ~5k in-flight tokens per sample that is ~250k KV tokens of
+# the ~350k a GPU holds at mem 0.8, so little retraction. Each sample's 1200 s timeout starts when it gets
+# a slot, so more concurrency does not eat into it by queueing. Tool calls get as many sandbox slots, or a
+# sample would wait for one inside its timeout. MAX_RUNNING_REQUESTS (128) is per DP replica (per GPU)
+# and does not bind. Concurrency changes speed only, not what is scored.
+export MAX_CONCURRENT=${MAX_CONCURRENT:-384}
+export TOOL_SANDBOX_CONCURRENCY=${TOOL_SANDBOX_CONCURRENCY:-${MAX_CONCURRENT}}
 # MRPD's eval sandbox inherits this environment. Without it, OpenBLAS reserves per-core buffers at
 # import and the child's 4 GB RLIMIT_AS turns every later allocation (any sympy call) into MemoryError
 # on many-core nodes. Same setting as the training sandbox (retool_miles/sandbox.py).
