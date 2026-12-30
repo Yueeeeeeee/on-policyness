@@ -11,8 +11,8 @@
 #   3. results -> <run>/eval/iter_XXXXXXX/hf/<dataset>/summary.json (already-evaluated steps are skipped)
 #   4. delete the HF copy unless KEEP_HF=1 (the FSDP checkpoint stays)
 # Megatron runs: the torch_dist checkpoint of each exported step, converted to BF16 HF (see below); same
-# result layout, labelled iter_<rollout id + 1>, i.e. by rollout steps (= optimizer steps for k = 1; a -spr<k> run has
-# made k times as many optimizer steps), so runs line up on rollout/step.
+# result layout, labelled iter_<rollout id + 1>, i.e. by rollout steps (= optimizer steps for k = 1; a
+# -spr<k> run has made k times as many optimizer steps), so runs line up on rollout/step.
 #
 # Every model is served the same way, whatever it was trained with: BF16 weights, BF16 KV cache, SGLang's
 # default attention backend. FP8 (and -kv8) arms are therefore evaluated as the BF16 policies they trained.
@@ -41,6 +41,7 @@ MRPD_ROOT=${MRPD_ROOT:?"set MRPD_ROOT to a checkout of github.com/Yueeeeeeee/MRP
 MILES_ROOT=${MILES_ROOT:-/root/miles}
 ORIGIN_HF_DIR=${ORIGIN_HF_DIR:-/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT}
 KEEP_HF=${KEEP_HF:-0}
+PYTHON=${PYTHON:-python}   # the image's Python (torch, safetensors, miles) for the converters
 MAX_TIMEOUT_RATE=${MAX_TIMEOUT_RATE:-0.05}
 EVAL_STEPS=${EVAL_STEPS:-}
 export PORT=${PORT:-30000}   # MRPD's math.sh serves on this port
@@ -111,7 +112,6 @@ run_math() {   # $1 = label, $2 = HF directory to serve
 # FSDP runs: <run>/iter_XXXXXXX/{model,meta.json} -> convert to <run>/iter_XXXXXXX/hf, evaluate, clean up.
 for meta in "${RUN_DIR}"/iter_*/meta.json; do
     ckpt=$(dirname "${meta}")
-    [ -f "${ckpt}/common.pt" ] && continue   # a Megatron torch_dist checkpoint, handled below
     label=$(basename "${ckpt}")
     wanted "${label}" || continue
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
@@ -120,7 +120,7 @@ for meta in "${RUN_DIR}"/iter_*/meta.json; do
         # HF's save_pretrained writes config.json before the weights, so a killed conversion leaves an
         # hf/ that looks finished. Convert aside and publish it only when complete.
         rm -rf "${ckpt}/hf" "${ckpt}/hf.tmp"
-        python "${MILES_ROOT}/tools/convert_fsdp_to_hf.py" \
+        "${PYTHON}" "${MILES_ROOT}/tools/convert_fsdp_to_hf.py" \
             --input-dir "${ckpt}" --output-dir "${ckpt}/hf.tmp" --origin-hf-dir "${ORIGIN_HF_DIR}"
         touch "${ckpt}/hf.tmp/.complete"
         mv "${ckpt}/hf.tmp" "${ckpt}/hf"
@@ -133,13 +133,15 @@ done
 # Megatron runs. Steps come from the --save-hf exports <run>/hf/rollout_RRRRRRR/.complete (rollout id R,
 # labelled iter_<R + 1>). The weights come from the torch_dist checkpoint saved at the same step,
 # <run>/iter_<R> (miles names Megatron checkpoints by rollout id, whatever --steps-per-rollout is; e.g.
-# iter_0000299 is step 300, while FSDP names the same step iter_0000300): the trainer's BF16 weights, converted with miles' convert_torch_dist_to_hf.py under the BF16 SFT config, so every arm is
-# evaluated as the BF16 policy it trained.
+# iter_0000299 is step 300, while FSDP names the same step iter_0000300; files __*_0.distcp, .metadata,
+# metadata.json): the trainer's BF16 weights, so every arm is evaluated as the BF16 policy it trained.
+# scripts/convert_megatron_to_hf.py converts them (miles' convert_torch_dist_to_hf.py needs a common.pt
+# that miles' saves do not have) and checks the result against the export of the same step: equal where
+# the export is BF16, within FP8 rounding where it is FP8.
 # The --save-hf export itself is not usable for FP8-rollout runs: Megatron-Bridge is built from the FP8
 # copy there and writes block-wise FP8 weights with *_scale_inv (and the FP8 config). Only when a step has
 # no torch_dist checkpoint is the export served, and only if check_hf_export.py finds it plain BF16 (a
 # BF16-rollout run), with the BF16 SFT config.
-VOCAB=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["vocab_size"])' "${ORIGIN_HF_DIR}/config.json")
 for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     hf=$(dirname "${done_marker}")
     rid=$((10#$(basename "${hf}" | sed 's/^rollout_//')))
@@ -148,14 +150,13 @@ for done_marker in "${RUN_DIR}"/hf/rollout_*/.complete; do
     if already_done "${label}"; then echo "skip ${label}: already evaluated"; continue; fi
     torch_dist=$(printf "%s/iter_%07d" "${RUN_DIR}" "${rid}")
     serve="${RUN_DIR}/eval_hf/${label}/hf"   # basename must be "hf" (MRPD names the results after it)
-    if [ -f "${torch_dist}/common.pt" ]; then
+    if [ -f "${torch_dist}/.metadata" ]; then
         echo "=== ${label} (megatron, ${torch_dist})"
         if [ ! -f "${serve}/.complete" ]; then
             rm -rf "${RUN_DIR}/eval_hf/${label}"
             mkdir -p "${RUN_DIR}/eval_hf/${label}"
-            # --vocab-size drops Megatron's vocab padding (151936 -> padded to a multiple of 128 x TP)
-            python "${MILES_ROOT}/tools/convert_torch_dist_to_hf.py" --input-dir "${torch_dist}" \
-                --output-dir "${serve}.tmp" --origin-hf-dir "${ORIGIN_HF_DIR}" --vocab-size "${VOCAB}"
+            "${PYTHON}" "${HERE}/convert_megatron_to_hf.py" --input-dir "${torch_dist}" \
+                --output-dir "${serve}.tmp" --origin-hf-dir "${ORIGIN_HF_DIR}" --compare-export "${hf}"
             touch "${serve}.tmp/.complete"
             mv "${serve}.tmp" "${serve}"
         fi

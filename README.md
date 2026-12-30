@@ -52,7 +52,7 @@ wandb login      # stores the key in ~/.netrc; never pass it on the command line
 
 ```bash
 cd /work/on-policyness && mkdir -p /work/logs
-QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 75 passed
+QWEN3_TOKENIZER_DIR=/work/ckpt/Math_Qwen3-4B-Instruct-2507_SFT python -m pytest -q   # 80 passed
 for lvl in strict sync one-step; do python scripts/run_retool.py --level $lvl --check-args; done
 python scripts/run_retool.py --level fully-async --staleness 2 --check-args
 ```
@@ -399,10 +399,17 @@ turns):
     Megatron-Bridge built from the FP8 copy, so it writes block-wise FP8 weights with `*_scale_inv` and
     the FP8 config. For example, `mg-fa2-a2-fp8` step 300 has 252 `F8_E4M3` linear weights, 252 scales,
     and 146 BF16 tensors.
-  - **`eval_checkpoints.sh` therefore converts the torch_dist checkpoint of the same step instead.** miles names Megatron
-    checkpoints by rollout id, so step 300 is `<run>/iter_0000299`, whatever `--steps-per-rollout` is
-    (FSDP names the same step `iter_0000300`). It holds the trainer's BF16 weights. The conversion uses miles' `convert_torch_dist_to_hf.py` with the BF16 SFT config and the
-    SFT vocab size, which drops Megatron's vocab padding.
+  - **`eval_checkpoints.sh` therefore converts the torch_dist checkpoint of the same step instead.**
+    - miles names Megatron checkpoints by rollout id, so step 300 is `<run>/iter_0000299`, whatever
+      `--steps-per-rollout` is. FSDP names the same step `iter_0000300`.
+    - The checkpoint holds the trainer's BF16 weights as `__*_0.distcp`, `.metadata` and `metadata.json`.
+      There is no `common.pt`, which miles' `convert_torch_dist_to_hf.py` needs.
+    - `scripts/convert_megatron_to_hf.py` reads the model tensors with `torch.distributed.checkpoint`. It
+      maps them with miles' Qwen2/Qwen3 rules, taking sizes from the SFT `config.json`, and drops the
+      vocab padding.
+    - It then compares the result with the export of the same step. Tensors the export holds in BF16 must
+      be equal. FP8 tensors, dequantized with their `*_scale_inv`, must be within FP8 rounding (relative
+      error < 0.08). A mapping error would be off by O(1), so this catches it before anything is served.
   - **The export is served only when a step has no torch_dist checkpoint, and only if it is plain BF16**
     (BF16-rollout runs). The BF16 SFT config then replaces the copied one.
   - **`scripts/check_hf_export.py` checks every HF copy before it is served.** It reads the safetensors
@@ -453,7 +460,8 @@ held equal across levels:
 ```
 retool_miles/   protocol.py (MRPD protocol), sandbox.py, generate_retool.py, reward.py, metrics.py
 scripts/        run_retool.py (launcher), prepare_megatron.py, patch_sglang_fp8.py (auto-applied),
-                eval_all.sh, eval_checkpoints.sh, check_hf_export.py, collect_wallclock.py
+                eval_all.sh, eval_checkpoints.sh, convert_megatron_to_hf.py, check_hf_export.py,
+                collect_wallclock.py
 tests/          CPU tests: protocol, sandbox, metrics, SGLang patch, multi-turn generate vs a fake SGLang,
                 launcher args, eval scripts (interrupt/resume with a fake MRPD)
 ```

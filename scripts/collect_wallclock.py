@@ -47,7 +47,7 @@ def _checkpoints(run: Path) -> list[tuple[int, float, Path]]:
     out = []
     for meta in run.glob("iter_*/meta.json"):
         match = ITER_RE.search(meta.parent.name)
-        if not match or (meta.parent / "common.pt").exists():  # Megatron torch_dist: steps come from hf/
+        if not match:  # Megatron torch_dist dirs have metadata.json, not meta.json; their steps come from hf/
             continue
         timestamp = json.loads(meta.read_text()).get("timestamp") or meta.stat().st_mtime
         out.append((int(match.group(1)), float(timestamp), meta.parent))
