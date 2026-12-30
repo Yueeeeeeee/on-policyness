@@ -44,7 +44,8 @@ for run in "${RUNS[@]}"; do
             break
         fi
     fi
-    grep -E "^(skip|===) " "${LOG_DIR}/${name}.log" | tail -n 1 | sed 's/^/  last: /'
+    last=$(grep -E "^(skip|===) " "${LOG_DIR}/${name}.log" | tail -n 1)
+    echo "  last: ${last:-no finished checkpoint to evaluate${EVAL_STEPS:+ at step(s) ${EVAL_STEPS}}}"
 done
 
 python3 "${HERE}/collect_wallclock.py" "${RUNS[@]}" \
