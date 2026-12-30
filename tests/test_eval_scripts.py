@@ -91,6 +91,7 @@ def env(tmp_path):
         FAKE_LOG=str(tmp_path / "served.log"),
         PORT="39917",
         PYTHON=sys.executable,
+        EVAL_DEP_CHECK="0",
     )
     return tmp_path, e
 

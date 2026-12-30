@@ -32,7 +32,7 @@
 # Optional: EVAL_STEPS="100 200 300" evaluates only those steps (empty: every checkpoint).
 #
 # Run it in a separate container on GPUs that no training run uses, so eval never enters any run's
-# wall-clock. Needs: the miles image, `pip install math-verify latex2sympy2_extended`, network access to
+# wall-clock. Needs: the miles image (the grader's extra packages are installed below if missing), network access to
 # the HF hub (datasets baohao/<name>), and all 8 GPUs of the node (MRPD defaults to SGLang dp=8).
 set -euo pipefail
 
@@ -74,6 +74,14 @@ if command -v pgrep > /dev/null && pgrep -f "eval/math/eval.py" > /dev/null; the
     echo "An eval.py is still running (pgrep -af eval/math/eval.py). Stop it first; two evals of one" >&2
     echo "checkpoint would write the same results.jsonl." >&2
     exit 1
+fi
+
+# MRPD's grader (eval/math/oat_math_grader.py, run by math.sh with `python`) imports these; the miles image
+# lacks them. Installed here so a fresh container needs no manual step. EVAL_DEP_CHECK=0 skips this.
+if [ "${EVAL_DEP_CHECK:-1}" = 1 ] && ! python -c "import math_verify, latex2sympy2_extended, pylatexenc" 2> /dev/null; then
+    echo "installing MRPD's grader dependencies (math-verify, latex2sympy2_extended, pylatexenc)"
+    python -m pip install -q math-verify latex2sympy2_extended pylatexenc
+    python -c "import math_verify, latex2sympy2_extended, pylatexenc"
 fi
 
 # $1 = step label iter_XXXXXXX. Done = every dataset has a summary.json with an acceptable timeout rate.

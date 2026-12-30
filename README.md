@@ -37,6 +37,11 @@ enough:
 git -C /root/miles log -1 --format='%h'
 # if not: git -C /root/miles fetch --depth 1 origin 8c1b4fc5240216c9dcbf0dd02ab6291584a11c04 && git -C /root/miles checkout FETCH_HEAD
 ```
+Then install the eval grader's packages (the image lacks them; `scripts/eval_checkpoints.sh` also
+installs them itself if they are missing):
+```bash
+pip install math-verify latex2sympy2_extended pylatexenc
+```
 
 ### 2. Code, checkpoint, data, W&B
 
@@ -203,8 +208,7 @@ FP8 needs no manual step. The launcher patches the image's SGLang before every F
 uses all 8).
 
 ```bash
-pip install math-verify latex2sympy2_extended
-cd /work/on-policyness && git pull
+cd /work/on-policyness && git pull      # eval_checkpoints.sh pip-installs the grader's packages if missing
 tmux new -s eval
 MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh                        # every run in /work/runs/onpolicyness
 EVAL_STEPS="100 200 300" MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh  # cheaper first pass: only these steps
