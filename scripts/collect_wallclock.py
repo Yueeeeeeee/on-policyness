@@ -99,13 +99,41 @@ def _exp_meta(run: Path) -> dict:
     return json.loads(meta.read_text())["script_args"] if meta.exists() else {}
 
 
+def steps_at_hours(run: Path, hours: list[float]) -> list[int]:
+    """For each budget H, the last checkpoint saved within H hours of run time (what the run would hand
+    over if stopped at H). Left out while the run is still short of H and not finished, since a later
+    checkpoint may still come before H."""
+    launches = _launch_times(run)
+    if not launches:
+        return []
+    wall = _wallclock(_checkpoints(run), launches)
+    if not wall:
+        return []
+    final = max(wall) >= (_exp_meta(run).get("num_rollout") or 300)
+    picked = set()
+    for h in hours:
+        within = [step for step, sec in wall.items() if sec <= h * 3600]
+        if within and (final or max(wall.values()) > h * 3600):
+            picked.add(max(within))
+    return sorted(picked)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--plot", type=Path)
     parser.add_argument("--json", type=Path, help="all rows (every column plus per-dataset timeout rates) as a JSON list")
+    parser.add_argument(
+        "--steps-at-hours", type=float, nargs="+", metavar="H",
+        help="print, per run, the checkpoint steps at these wall-clock budgets (eval_checkpoints.sh EVAL_HOURS) and exit",
+    )
     args = parser.parse_args()
+
+    if args.steps_at_hours:
+        for run in args.runs:
+            print(" ".join(map(str, steps_at_hours(run, args.steps_at_hours))))
+        return
 
     rows = []
     datasets: set[str] = set()

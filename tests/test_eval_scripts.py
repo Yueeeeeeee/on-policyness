@@ -160,6 +160,36 @@ def test_eval_steps_filter(env):
     assert _served(tmp) == [f"{run}/iter_0000040/hf RESUME=1"]
 
 
+def _timed_fsdp_run(tmp: Path, hours: dict, num_rollout: int) -> Path:
+    run = tmp / "runs" / "sync_tis_s1234"
+    run.mkdir(parents=True)
+    t0 = 1_000_000.0
+    (run / "run_meta.json").write_text(json.dumps({"script_args": {"num_rollout": num_rollout}, "launches": [{"launch_time": t0}]}))
+    for s, h in hours.items():
+        ckpt = run / f"iter_{s:07d}"
+        ckpt.mkdir()
+        (ckpt / "meta.json").write_text(json.dumps({"timestamp": t0 + h * 3600}))
+    return run
+
+
+def test_eval_hours_picks_the_checkpoint_each_budget_would_hand_over(env):
+    tmp, e = env
+    run = _timed_fsdp_run(tmp, {20: 5, 40: 9, 60: 11, 80: 16}, num_rollout=80)
+    r = _run(run, e, EVAL_HOURS="10 15 20")
+    assert r.returncode == 0, r.stderr
+    # 10 h -> 40 (saved at 9 h), 15 h -> 60, 20 h -> 80: finished at 16 h, so that is what it hands over
+    assert _served(tmp) == [f"{run}/iter_{s:07d}/hf RESUME=1" for s in (40, 60, 80)]
+
+
+def test_eval_hours_waits_while_a_run_is_short_of_the_budget(env):
+    tmp, e = env
+    run = _timed_fsdp_run(tmp, {20: 5, 40: 9, 60: 11, 80: 16}, num_rollout=300)
+    assert _run(run, e, EVAL_HOURS="10 20").returncode == 0
+    assert _served(tmp) == [f"{run}/iter_0000040/hf RESUME=1"]  # 20 h: still training at 16 h, not yet known
+    assert _run(run, e, EVAL_HOURS="30", EVAL_STEPS="20").returncode == 0
+    assert _served(tmp)[-1] == f"{run}/iter_0000020/hf RESUME=1" and len(_served(tmp)) == 2
+
+
 def _megatron_run(tmp: Path, tensors: dict, rid: int = 299, name: str = "mg-fa4-a2-fp8-kv8_tis_s1234") -> Path:
     run = tmp / "runs" / name
     hf = run / "hf" / f"rollout_{rid:07d}"

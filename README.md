@@ -212,6 +212,7 @@ cd /work/on-policyness && git pull      # eval_checkpoints.sh pip-installs the g
 tmux new -s eval
 MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh                        # every run in /work/runs/onpolicyness
 EVAL_STEPS="100 200 300" MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh  # cheaper first pass: only these steps
+EVAL_HOURS="10 15 20" MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh     # per run, the checkpoint at each wall-clock budget
 MRPD_ROOT=/work/MRPD bash scripts/eval_all.sh /work/runs/onpolicyness/mg-*kv8*   # only some runs
 ```
 

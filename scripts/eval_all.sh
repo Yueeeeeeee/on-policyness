@@ -4,6 +4,7 @@
 #
 #   MRPD_ROOT=/work/MRPD bash /work/on-policyness/scripts/eval_all.sh            # all runs, all steps
 #   EVAL_STEPS="100 200 300" MRPD_ROOT=/work/MRPD bash .../eval_all.sh             # a cheaper first pass
+#   EVAL_HOURS="10 15 20" MRPD_ROOT=/work/MRPD bash .../eval_all.sh                # each run's checkpoint at 10/15/20 h
 #   MRPD_ROOT=/work/MRPD bash .../eval_all.sh /work/runs/onpolicyness/mg-fa4*      # only some runs
 #
 # Arguments: run directories, or one directory holding them (default /work/runs/onpolicyness).
@@ -45,7 +46,7 @@ for run in "${RUNS[@]}"; do
         fi
     fi
     last=$(grep -E "^(skip|===) " "${LOG_DIR}/${name}.log" | tail -n 1)
-    echo "  last: ${last:-no finished checkpoint to evaluate${EVAL_STEPS:+ at step(s) ${EVAL_STEPS}}}"
+    echo "  last: ${last:-no finished checkpoint to evaluate${EVAL_STEPS:+ at step(s) ${EVAL_STEPS}}${EVAL_HOURS:+ at ${EVAL_HOURS} h}}"
 done
 
 python3 "${HERE}/collect_wallclock.py" "${RUNS[@]}" \

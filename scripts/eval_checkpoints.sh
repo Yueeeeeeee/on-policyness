@@ -30,6 +30,9 @@
 # Do not evaluate the same run from two nodes at once.
 #
 # Optional: EVAL_STEPS="100 200 300" evaluates only those steps (empty: every checkpoint).
+# Optional: EVAL_HOURS="10 15 20" adds, per run, the last checkpoint saved within each budget of run time
+# (wall-clock from the checkpoints' save times, as in collect_wallclock.py; a run that finished earlier
+# contributes its final checkpoint). With either set, only the listed checkpoints are evaluated.
 #
 # Run it in a separate container on GPUs that no training run uses, so eval never enters any run's
 # wall-clock. Needs: the miles image (the grader's extra packages are installed below if missing), network access to
@@ -44,6 +47,7 @@ KEEP_HF=${KEEP_HF:-0}
 PYTHON=${PYTHON:-python}   # the image's Python (torch, safetensors, miles) for the converters
 MAX_TIMEOUT_RATE=${MAX_TIMEOUT_RATE:-0.05}
 EVAL_STEPS=${EVAL_STEPS:-}
+EVAL_HOURS=${EVAL_HOURS:-}
 export PORT=${PORT:-30000}   # MRPD's math.sh serves on this port
 # Throughput: MRPD's math.sh serves TP 1 x DP 8 (a 4B model fits one GPU; TP would only add all-reduces).
 # Its eval.py keeps MAX_CONCURRENT samples in flight in total (MRPD default 128 = 16 per GPU, which leaves
@@ -62,6 +66,12 @@ export DATASETS=${DATASETS:-"aime24 aime25 amc23 minerva_math olympiadbench math
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 shopt -s nullglob
+
+if [ -n "${EVAL_HOURS}" ]; then
+    at_hours=$(python3 "${HERE}/collect_wallclock.py" "${RUN_DIR}" --steps-at-hours ${EVAL_HOURS})
+    echo "EVAL_HOURS=${EVAL_HOURS} -> step(s) ${at_hours:-none yet}"
+    EVAL_STEPS="${EVAL_STEPS} ${at_hours}"
+fi
 
 # Leftovers of an interrupted eval would make the new server fail on the port, or race the new eval.py
 # on the same results.jsonl.
@@ -105,7 +115,7 @@ PYEOF
 }
 
 wanted() {
-    [ -z "${EVAL_STEPS}" ] && return 0
+    [ -z "${EVAL_STEPS}${EVAL_HOURS}" ] && return 0
     local step=$((10#${1#iter_}))
     for s in ${EVAL_STEPS}; do
         [ "${step}" -eq "${s}" ] && return 0
