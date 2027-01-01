@@ -357,3 +357,38 @@ def test_killed_torch_dist_conversion_is_redone(env):
     r = _run(run, e)
     assert r.returncode == 0, r.stdout + r.stderr
     assert _served(tmp) == [f"{run}/eval_hf/iter_0000300/hf RESUME=1"]
+
+
+def test_megatron_step_grid_and_hours_use_rollout_id_plus_one(env):
+    """Megatron saves rollout ids 19, 39, ..., 299 (torch_dist iter_<R>, export hf/rollout_<R>). Step s is
+    R + 1 everywhere: EVAL_STEPS="100 ... 300" must pick R = 99 ... 299, label them iter_<R + 1>, and
+    EVAL_HOURS must count the same way (the final checkpoint is step 300 = num_rollout)."""
+    tmp, e = env
+    pytest.importorskip("torch")
+    from megatron_fixture import CFG, fp8_export, hf_tensors, write_hf, write_torch_dist
+
+    hf = hf_tensors()
+    origin = write_hf(tmp / "sft_tiny", hf)
+    e = {**e, "ORIGIN_HF_DIR": str(origin)}
+    run = tmp / "runs" / "mg-fa4-a2-spr2-fp8-kv8_tis_s1234"
+    t0 = 1_000_000.0
+    rids = list(range(59, 300, 20))  # 59 ... 299
+    for i, rid in enumerate(rids):
+        exp = write_hf(run / "hf" / f"rollout_{rid:07d}", fp8_export(hf), {**CFG, "quantization_config": {"quant_method": "fp8"}})
+        (exp / ".complete").write_text("")
+        t = t0 + (i + 1) * 3600  # step 60 at 1 h, 80 at 2 h, ..., 300 at 13 h
+        os.utime(exp / ".complete", (t, t))
+        write_torch_dist(run / f"iter_{rid:07d}", hf)
+    (run / "run_meta.json").write_text(json.dumps({"script_args": {"num_rollout": 300}, "launches": [{"launch_time": t0}]}))
+
+    r = _run(run, e, EVAL_STEPS=" ".join(map(str, range(100, 301, 20))))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _served(tmp) == [f"{run}/eval_hf/iter_{s:07d}/hf RESUME=1" for s in range(100, 301, 20)]
+    for s in range(100, 301, 20):
+        assert f"=== iter_{s:07d} (megatron, {run}/iter_{s - 1:07d})" in r.stdout
+    assert not (run / "eval" / "iter_0000080").exists()
+
+    # 5.5 h -> step 140 (saved at 5 h); 20 h -> 300, the final checkpoint at 13 h
+    out = subprocess.run(["python3", str(REPO / "scripts" / "collect_wallclock.py"), str(run), "--steps-at-hours", "5.5", "20"],
+                         capture_output=True, text=True, check=True).stdout.split()
+    assert out == ["140", "300"]
